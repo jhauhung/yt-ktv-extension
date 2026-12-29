@@ -34,9 +34,14 @@ function readFirebaseConfig() {
   return null;
 }
 
-// Allow Firebase Auth popup & /ext-auth window.opener postMessage
-app.use((_req, res, next) => {
-  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+// Preserve window.opener for /ext-auth (opened from chrome-extension:// Side Panel)
+// while allowing Firebase Auth popups across all routes.
+app.use((req, res, next) => {
+  if (req.path === '/ext-auth' || req.path.startsWith('/ext-auth/')) {
+    res.setHeader('Cross-Origin-Opener-Policy', 'unsafe-none');
+  } else {
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+  }
   res.setHeader('X-Content-Type-Options', 'nosniff');
   next();
 });

@@ -34,6 +34,15 @@
         "content/youtube-sync.js"
       ],
       "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://yt-ktv-room-932381849734.us-east1.run.app/ext-auth*"
+      ],
+      "js": [
+        "content/ext-auth-bridge.js"
+      ],
+      "run_at": "document_start"
     }
   ],
   "action": {

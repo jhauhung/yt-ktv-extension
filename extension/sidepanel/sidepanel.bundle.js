@@ -19710,12 +19710,17 @@ async function signInWithGoogleExtension() {
   if (!webAppUrl) {
     throw new Error("\u5C1A\u672A\u8A2D\u5B9A\u767B\u5165\u9801\u9762\u7DB2\u5740\uFF0C\u8ACB\u78BA\u8A8D\u96F2\u7AEF\u670D\u52D9\u5DF2\u5C31\u7DD2\u3002");
   }
+  const authNonce = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
   let authUrl = "";
   let expectedOrigin = "";
   try {
     const parsed = new URL(`${webAppUrl}/ext-auth`);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       throw new Error("invalid protocol");
+    }
+    parsed.searchParams.set("nonce", authNonce);
+    if (typeof window !== "undefined" && window.location?.origin?.startsWith("chrome-extension://")) {
+      parsed.searchParams.set("extOrigin", window.location.origin);
     }
     authUrl = parsed.toString();
     expectedOrigin = parsed.origin;
@@ -19729,7 +19734,10 @@ async function signInWithGoogleExtension() {
   const authPayload = await new Promise((resolve, reject) => {
     let settled = false;
     const cleanup = () => {
-      window.removeEventListener("message", onMessage);
+      window.removeEventListener("message", onWindowMessage);
+      if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
+        chrome.runtime.onMessage.removeListener(onRuntimeMessage);
+      }
       clearInterval(closePollTimer);
       clearTimeout(timeoutTimer);
     };
@@ -19745,24 +19753,47 @@ async function signInWithGoogleExtension() {
       cleanup();
       reject(err);
     };
-    const onMessage = (event) => {
-      if (event.origin !== expectedOrigin) {
-        return;
-      }
-      const data = event.data;
+    const handleAuthData = (data, requireNonceMatch) => {
       if (!data || typeof data !== "object" || data.type !== "YT_KTV_EXT_AUTH") {
-        return;
+        return false;
+      }
+      if (requireNonceMatch && data.nonce !== authNonce) {
+        return false;
+      }
+      if (data.nonce && data.nonce !== authNonce) {
+        return false;
       }
       if (data.error) {
         finishReject(new Error(String(data.error)));
-        return;
+        return true;
       }
       finishResolve({
         idToken: typeof data.idToken === "string" && data.idToken ? data.idToken : null,
         accessToken: typeof data.accessToken === "string" && data.accessToken ? data.accessToken : null
       });
+      return true;
     };
-    window.addEventListener("message", onMessage);
+    const onWindowMessage = (event) => {
+      if (event.origin !== expectedOrigin) {
+        return;
+      }
+      handleAuthData(event.data, false);
+    };
+    const onRuntimeMessage = (message, _sender, sendResponse) => {
+      if (!message || message.type !== "YT_KTV_EXT_AUTH") {
+        return;
+      }
+      if (handleAuthData(message, true)) {
+        try {
+          sendResponse({ ok: true });
+        } catch {
+        }
+      }
+    };
+    window.addEventListener("message", onWindowMessage);
+    if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
+      chrome.runtime.onMessage.addListener(onRuntimeMessage);
+    }
     const closePollTimer = setInterval(() => {
       try {
         if (popup.closed) {

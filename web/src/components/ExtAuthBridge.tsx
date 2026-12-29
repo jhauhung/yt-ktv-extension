@@ -12,14 +12,24 @@ export function ExtAuthBridge({ runtime, loading }: ExtAuthBridgeProps) {
   const [successName, setSuccessName] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const hasOpener = typeof window !== 'undefined' && Boolean(window.opener && !window.opener.closed);
+  const searchParams =
+    typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+  const authNonce = searchParams?.get('nonce')?.trim() || '';
+  const rawExtOrigin = searchParams?.get('extOrigin')?.trim() || '';
+  const safeExtOrigin = /^chrome-extension:\/\/[a-p]{32}$/.test(rawExtOrigin)
+    ? rawExtOrigin
+    : '*';
+
+  const hasOpener =
+    typeof window !== 'undefined' && Boolean(window.opener && !window.opener.closed);
+  const hasBridge = hasOpener || authNonce.length >= 8;
 
   const handleExtensionSignIn = async () => {
     if (!runtime?.auth) {
       setErrorMessage('登入服務尚未就緒，請稍後再試。');
       return;
     }
-    if (!hasOpener) {
+    if (!hasBridge) {
       setErrorMessage('找不到對應的擴充功能視窗，請從 Chrome 擴充功能側邊欄重新點選登入。');
       return;
     }
@@ -37,6 +47,7 @@ export function ExtAuthBridge({ runtime, loading }: ExtAuthBridgeProps) {
 
     const payload = {
       type: 'YT_KTV_EXT_AUTH',
+      nonce: authNonce || null,
       idToken: result.credential?.idToken ?? null,
       accessToken: result.credential?.accessToken ?? null,
       user: {
@@ -46,13 +57,31 @@ export function ExtAuthBridge({ runtime, loading }: ExtAuthBridgeProps) {
       },
     };
 
+    let delivered = false;
     try {
-      window.opener.postMessage(payload, '*');
+      if (window.opener && !window.opener.closed) {
+        window.opener.postMessage(payload, safeExtOrigin);
+        delivered = true;
+      }
+    } catch {
+      // Fall through to same-origin content-script bridge below.
+    }
+
+    try {
+      if (authNonce) {
+        window.postMessage(payload, window.location.origin);
+        delivered = true;
+      }
+    } catch {
+      // Ignore same-origin postMessage errors if opener already succeeded.
+    }
+
+    if (delivered) {
       setSuccessName(result.user.displayName || '歌友');
       window.setTimeout(() => {
         window.close();
       }, 600);
-    } catch {
+    } else {
       setErrorMessage('無法將登入結果傳回擴充功能，請關閉此視窗後從側邊欄再試一次。');
     }
   };
@@ -83,7 +112,7 @@ export function ExtAuthBridge({ runtime, loading }: ExtAuthBridgeProps) {
           </div>
         )}
 
-        {!loading && !hasOpener && (
+        {!loading && !hasBridge && (
           <div className="warning-banner" role="status">
             <AlertTriangle size={18} aria-hidden="true" />
             <div>
@@ -114,7 +143,7 @@ export function ExtAuthBridge({ runtime, loading }: ExtAuthBridgeProps) {
           <button
             type="button"
             className="btn btn-primary btn-lg btn-full"
-            disabled={loading || signingIn || !runtime?.configured || !hasOpener}
+            disabled={loading || signingIn || !runtime?.configured || !hasBridge}
             onClick={handleExtensionSignIn}
           >
             <LogIn size={18} aria-hidden="true" />

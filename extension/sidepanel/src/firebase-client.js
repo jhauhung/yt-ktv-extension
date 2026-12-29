@@ -185,12 +185,21 @@ export async function signInWithGoogleExtension() {
     throw new Error('尚未設定登入頁面網址，請確認雲端服務已就緒。');
   }
 
+  const authNonce =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+
   let authUrl = '';
   let expectedOrigin = '';
   try {
     const parsed = new URL(`${webAppUrl}/ext-auth`);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       throw new Error('invalid protocol');
+    }
+    parsed.searchParams.set('nonce', authNonce);
+    if (typeof window !== 'undefined' && window.location?.origin?.startsWith('chrome-extension://')) {
+      parsed.searchParams.set('extOrigin', window.location.origin);
     }
     authUrl = parsed.toString();
     expectedOrigin = parsed.origin;
@@ -207,7 +216,10 @@ export async function signInWithGoogleExtension() {
     let settled = false;
 
     const cleanup = () => {
-      window.removeEventListener('message', onMessage);
+      window.removeEventListener('message', onWindowMessage);
+      if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
+        chrome.runtime.onMessage.removeListener(onRuntimeMessage);
+      }
       clearInterval(closePollTimer);
       clearTimeout(timeoutTimer);
     };
@@ -226,17 +238,19 @@ export async function signInWithGoogleExtension() {
       reject(err);
     };
 
-    const onMessage = (event) => {
-      if (event.origin !== expectedOrigin) {
-        return;
-      }
-      const data = event.data;
+    const handleAuthData = (data, requireNonceMatch) => {
       if (!data || typeof data !== 'object' || data.type !== 'YT_KTV_EXT_AUTH') {
-        return;
+        return false;
+      }
+      if (requireNonceMatch && data.nonce !== authNonce) {
+        return false;
+      }
+      if (data.nonce && data.nonce !== authNonce) {
+        return false;
       }
       if (data.error) {
         finishReject(new Error(String(data.error)));
-        return;
+        return true;
       }
       finishResolve({
         idToken: typeof data.idToken === 'string' && data.idToken ? data.idToken : null,
@@ -245,9 +259,33 @@ export async function signInWithGoogleExtension() {
             ? data.accessToken
             : null,
       });
+      return true;
     };
 
-    window.addEventListener('message', onMessage);
+    const onWindowMessage = (event) => {
+      if (event.origin !== expectedOrigin) {
+        return;
+      }
+      handleAuthData(event.data, false);
+    };
+
+    const onRuntimeMessage = (message, _sender, sendResponse) => {
+      if (!message || message.type !== 'YT_KTV_EXT_AUTH') {
+        return;
+      }
+      if (handleAuthData(message, true)) {
+        try {
+          sendResponse({ ok: true });
+        } catch {
+          // Ignore response errors.
+        }
+      }
+    };
+
+    window.addEventListener('message', onWindowMessage);
+    if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
+      chrome.runtime.onMessage.addListener(onRuntimeMessage);
+    }
 
     const closePollTimer = setInterval(() => {
       try {
