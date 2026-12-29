@@ -5,6 +5,7 @@
   "version": "2.0.0",
   "description": "即時去除 YouTube 與網頁音訊人聲、±12 半音不變速升降 Key 與歌曲記憶，並支援多人同步 K 歌包廂與輪流上麥獻唱。",
   "permissions": [
+    "activeTab",
     "tabCapture",
     "offscreen",
     "storage",

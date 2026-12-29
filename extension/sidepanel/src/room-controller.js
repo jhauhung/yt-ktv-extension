@@ -350,7 +350,10 @@ export class RoomController {
   }
 
   async refreshActiveTab() {
-    const res = await this._sendToBackground(MSG.GET_ACTIVE_TAB_INFO);
+    const prevActive = Boolean(this._state.activeTab?.active);
+    const res = await this._sendToBackground(MSG.GET_ACTIVE_TAB_INFO, {
+      preferYouTube: Boolean(this._state.roomId),
+    });
     if (res && res.ok) {
       const tabInfo = {
         tabId: res.tabId ?? null,
@@ -362,9 +365,102 @@ export class RoomController {
         active: Boolean(res.active),
       };
       this._setState({ activeTab: tabInfo });
+
+      // If local capture just became active while inside a room, immediately push room KTV settings
+      if (!prevActive && tabInfo.active && this._state.room?.ktvSettings) {
+        const myUid = this._state.user?.uid;
+        const isListeningToRemote = Boolean(
+          this._state.room.activeSingerUid &&
+            myUid &&
+            this._state.room.activeSingerUid !== myUid,
+        );
+        if (!isListeningToRemote) {
+          const sanitized = serializeKtvSettings(this._state.room.ktvSettings);
+          const applyRes = await this._sendToBackground(MSG.UPDATE_SETTINGS, {
+            tabId: tabInfo.tabId,
+            settings: sanitized,
+          });
+          if (applyRes?.ok) {
+            this._lastAppliedKtvSettings = sanitized;
+          }
+        }
+      }
+
       return tabInfo;
     }
     return this._state.activeTab;
+  }
+
+  async _tryAcquireStreamIdForTab(tabId) {
+    if (
+      typeof tabId !== 'number' ||
+      typeof chrome === 'undefined' ||
+      typeof chrome.tabCapture?.getMediaStreamId !== 'function'
+    ) {
+      return null;
+    }
+    try {
+      const id = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
+      return typeof id === 'string' && id.trim().length > 0 ? id.trim() : null;
+    } catch {
+      return null;
+    }
+  }
+
+  _formatLocalCaptureHint(rawError) {
+    const msg = typeof rawError === 'string' ? rawError.trim() : '';
+    if (
+      !msg ||
+      msg.includes('授權') ||
+      msg.includes('圖示') ||
+      msg.toLowerCase().includes('activetab') ||
+      msg.toLowerCase().includes('not been invoked')
+    ) {
+      return 'Chrome 安全限制要求先授權目前 YouTube 分頁：請點擊右上角「YouTube KTV」擴充圖示一次（或按 Alt+Shift+V），授權後去人聲與升降 Key 就會即時生效。';
+    }
+    return msg;
+  }
+
+  async activateLocalAudio() {
+    const currentTab = this._state.activeTab;
+    const streamIdPromise =
+      currentTab?.tabId && currentTab.capturable && !currentTab.active
+        ? this._tryAcquireStreamIdForTab(currentTab.tabId)
+        : null;
+
+    const tab = currentTab?.tabId ? currentTab : await this.refreshActiveTab();
+    if (!tab?.tabId || !tab.capturable) {
+      this.setError('請先切換至可播放音樂的 YouTube 分頁，再啟用本機音效處理。');
+      return false;
+    }
+
+    const desiredSettings = serializeKtvSettings(
+      this._state.room?.ktvSettings || DEFAULT_SETTINGS,
+    );
+    const streamId = streamIdPromise ? await streamIdPromise : null;
+    const payload = {
+      tabId: tab.tabId,
+      settings: desiredSettings,
+    };
+    if (streamId) {
+      payload.streamId = streamId;
+    }
+
+    const res = await this._sendToBackground(
+      tab.active ? MSG.UPDATE_SETTINGS : MSG.ENABLE_CAPTURE,
+      payload,
+    );
+    await this.refreshActiveTab();
+
+    if (res && res.ok) {
+      this._lastAppliedKtvSettings = desiredSettings;
+      this.clearError();
+      this.showNotice('本機音訊處理引擎已啟用！去人聲與升降 Key 現在會即時生效。');
+      return true;
+    }
+
+    this.setError(this._formatLocalCaptureHint(res?.error));
+    return false;
   }
 
   async _refreshRtcStatus() {
@@ -1148,12 +1244,14 @@ export class RoomController {
       if (!isListeningToRemote && nextRoom.ktvSettings) {
         const sanitized = serializeKtvSettings(nextRoom.ktvSettings);
         if (!ktvSettingsEqual(this._lastAppliedKtvSettings, sanitized)) {
-          this._lastAppliedKtvSettings = sanitized;
           if (tab?.tabId && tab.active) {
-            await this._sendToBackground(MSG.UPDATE_SETTINGS, {
+            const applyRes = await this._sendToBackground(MSG.UPDATE_SETTINGS, {
               tabId: tab.tabId,
               settings: sanitized,
             });
+            if (applyRes?.ok) {
+              this._lastAppliedKtvSettings = sanitized;
+            }
           }
         }
       }
@@ -1184,11 +1282,14 @@ export class RoomController {
 
     // Ensure tabCapture is active on the YouTube tab so backing track enters the broadcast mix bus
     if (tab?.tabId && tab.capturable && !tab.active) {
-      await this._sendToBackground(MSG.ENABLE_CAPTURE, {
+      const enableRes = await this._sendToBackground(MSG.ENABLE_CAPTURE, {
         tabId: tab.tabId,
         settings: serializeKtvSettings(room.ktvSettings || DEFAULT_SETTINGS),
       });
       await this.refreshActiveTab();
+      if (!enableRes?.ok) {
+        this.setError(this._formatLocalCaptureHint(enableRes?.error));
+      }
     } else if (tab?.tabId && tab.active && room.ktvSettings) {
       await this._sendToBackground(MSG.UPDATE_SETTINGS, {
         tabId: tab.tabId,
@@ -1320,22 +1421,43 @@ export class RoomController {
     }
 
     const nextSettings = serializeKtvSettings(patch, room.ktvSettings || DEFAULT_SETTINGS);
-    this._lastAppliedKtvSettings = nextSettings;
+
+    // Synchronously try to grab streamId inside the user click gesture when capture is not yet active
+    const streamIdPromise =
+      activeTab?.tabId && activeTab.capturable && !activeTab.active
+        ? this._tryAcquireStreamIdForTab(activeTab.tabId)
+        : null;
 
     // Immediately apply to local Offscreen engine for zero-latency feedback
-    if (activeTab?.tabId && activeTab.capturable) {
-      if (!activeTab.active) {
-        await this._sendToBackground(MSG.ENABLE_CAPTURE, {
-          tabId: activeTab.tabId,
+    const targetTab = activeTab?.tabId ? activeTab : await this.refreshActiveTab();
+    if (targetTab?.tabId && targetTab.capturable) {
+      let captureRes;
+      if (!targetTab.active) {
+        const streamId = streamIdPromise ? await streamIdPromise : null;
+        const enablePayload = {
+          tabId: targetTab.tabId,
           settings: nextSettings,
-        });
+        };
+        if (streamId) {
+          enablePayload.streamId = streamId;
+        }
+        captureRes = await this._sendToBackground(MSG.ENABLE_CAPTURE, enablePayload);
         await this.refreshActiveTab();
       } else {
-        await this._sendToBackground(MSG.UPDATE_SETTINGS, {
-          tabId: activeTab.tabId,
+        captureRes = await this._sendToBackground(MSG.UPDATE_SETTINGS, {
+          tabId: targetTab.tabId,
           settings: nextSettings,
         });
       }
+
+      if (captureRes && captureRes.ok) {
+        this._lastAppliedKtvSettings = nextSettings;
+        this.clearError();
+      } else {
+        this.setError(this._formatLocalCaptureHint(captureRes?.error));
+      }
+    } else {
+      this.setError('找不到可處理音訊的 YouTube 分頁，請先切換至 YouTube 播放頁面。');
     }
 
     const db = getDbInstance();

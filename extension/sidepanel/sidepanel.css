@@ -1551,6 +1551,58 @@ input[type="range"].range-slider:disabled {
   color: var(--text-primary);
 }
 
+/* Local Audio Engine Status Strip */
+.audio-engine-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  font-size: 11.5px;
+}
+
+.audio-engine-strip[data-active="true"] {
+  border-color: color-mix(in srgb, var(--vocal-accent) 40%, var(--border-subtle));
+  background: color-mix(in srgb, var(--vocal-accent) 10%, var(--bg-surface));
+}
+
+.audio-engine-info {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-inline-size: 0;
+}
+
+.audio-engine-dot {
+  inline-size: 8px;
+  block-size: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text-muted);
+}
+
+.audio-engine-strip[data-active="true"] .audio-engine-dot {
+  background: #22c55e;
+  box-shadow: 0 0 0 3px color-mix(in srgb, #22c55e 25%, transparent);
+}
+
+.audio-engine-strip[data-active="false"] .audio-engine-dot {
+  background: #f59e0b;
+}
+
+.audio-engine-text {
+  color: var(--text-secondary);
+  line-height: 1.35;
+}
+
+.audio-engine-strip[data-active="true"] .audio-engine-text {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
 /* ==========================================================================
    Forced Colors Mode (Windows High Contrast)
    ========================================================================== */
@@ -1559,6 +1611,7 @@ input[type="range"].range-slider:disabled {
   .banner,
   .room-id-strip,
   .song-banner,
+  .audio-engine-strip,
   .stage-status-box,
   .list-row,
   .tabs-bar {

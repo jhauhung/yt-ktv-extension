@@ -67,6 +67,7 @@ if (!fs.existsSync(manifestPath)) {
       fail('manifest.permissions must be a non-empty array');
     }
     for (const perm of [
+      'activeTab',
       'tabCapture',
       'offscreen',
       'storage',

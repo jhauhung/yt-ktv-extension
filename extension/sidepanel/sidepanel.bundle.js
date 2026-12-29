@@ -20054,7 +20054,10 @@ var RoomController = class {
     void this.refreshActiveTab();
   }
   async refreshActiveTab() {
-    const res = await this._sendToBackground(MSG.GET_ACTIVE_TAB_INFO);
+    const prevActive = Boolean(this._state.activeTab?.active);
+    const res = await this._sendToBackground(MSG.GET_ACTIVE_TAB_INFO, {
+      preferYouTube: Boolean(this._state.roomId)
+    });
     if (res && res.ok) {
       const tabInfo = {
         tabId: res.tabId ?? null,
@@ -20066,9 +20069,76 @@ var RoomController = class {
         active: Boolean(res.active)
       };
       this._setState({ activeTab: tabInfo });
+      if (!prevActive && tabInfo.active && this._state.room?.ktvSettings) {
+        const myUid = this._state.user?.uid;
+        const isListeningToRemote = Boolean(
+          this._state.room.activeSingerUid && myUid && this._state.room.activeSingerUid !== myUid
+        );
+        if (!isListeningToRemote) {
+          const sanitized = serializeKtvSettings(this._state.room.ktvSettings);
+          const applyRes = await this._sendToBackground(MSG.UPDATE_SETTINGS, {
+            tabId: tabInfo.tabId,
+            settings: sanitized
+          });
+          if (applyRes?.ok) {
+            this._lastAppliedKtvSettings = sanitized;
+          }
+        }
+      }
       return tabInfo;
     }
     return this._state.activeTab;
+  }
+  async _tryAcquireStreamIdForTab(tabId) {
+    if (typeof tabId !== "number" || typeof chrome === "undefined" || typeof chrome.tabCapture?.getMediaStreamId !== "function") {
+      return null;
+    }
+    try {
+      const id = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
+      return typeof id === "string" && id.trim().length > 0 ? id.trim() : null;
+    } catch {
+      return null;
+    }
+  }
+  _formatLocalCaptureHint(rawError) {
+    const msg = typeof rawError === "string" ? rawError.trim() : "";
+    if (!msg || msg.includes("\u6388\u6B0A") || msg.includes("\u5716\u793A") || msg.toLowerCase().includes("activetab") || msg.toLowerCase().includes("not been invoked")) {
+      return "Chrome \u5B89\u5168\u9650\u5236\u8981\u6C42\u5148\u6388\u6B0A\u76EE\u524D YouTube \u5206\u9801\uFF1A\u8ACB\u9EDE\u64CA\u53F3\u4E0A\u89D2\u300CYouTube KTV\u300D\u64F4\u5145\u5716\u793A\u4E00\u6B21\uFF08\u6216\u6309 Alt+Shift+V\uFF09\uFF0C\u6388\u6B0A\u5F8C\u53BB\u4EBA\u8072\u8207\u5347\u964D Key \u5C31\u6703\u5373\u6642\u751F\u6548\u3002";
+    }
+    return msg;
+  }
+  async activateLocalAudio() {
+    const currentTab = this._state.activeTab;
+    const streamIdPromise = currentTab?.tabId && currentTab.capturable && !currentTab.active ? this._tryAcquireStreamIdForTab(currentTab.tabId) : null;
+    const tab = currentTab?.tabId ? currentTab : await this.refreshActiveTab();
+    if (!tab?.tabId || !tab.capturable) {
+      this.setError("\u8ACB\u5148\u5207\u63DB\u81F3\u53EF\u64AD\u653E\u97F3\u6A02\u7684 YouTube \u5206\u9801\uFF0C\u518D\u555F\u7528\u672C\u6A5F\u97F3\u6548\u8655\u7406\u3002");
+      return false;
+    }
+    const desiredSettings = serializeKtvSettings(
+      this._state.room?.ktvSettings || DEFAULT_SETTINGS
+    );
+    const streamId = streamIdPromise ? await streamIdPromise : null;
+    const payload = {
+      tabId: tab.tabId,
+      settings: desiredSettings
+    };
+    if (streamId) {
+      payload.streamId = streamId;
+    }
+    const res = await this._sendToBackground(
+      tab.active ? MSG.UPDATE_SETTINGS : MSG.ENABLE_CAPTURE,
+      payload
+    );
+    await this.refreshActiveTab();
+    if (res && res.ok) {
+      this._lastAppliedKtvSettings = desiredSettings;
+      this.clearError();
+      this.showNotice("\u672C\u6A5F\u97F3\u8A0A\u8655\u7406\u5F15\u64CE\u5DF2\u555F\u7528\uFF01\u53BB\u4EBA\u8072\u8207\u5347\u964D Key \u73FE\u5728\u6703\u5373\u6642\u751F\u6548\u3002");
+      return true;
+    }
+    this.setError(this._formatLocalCaptureHint(res?.error));
+    return false;
   }
   async _refreshRtcStatus() {
     const res = await this._sendToBackground(MSG.GET_RTC_STATUS);
@@ -20739,12 +20809,14 @@ var RoomController = class {
       if (!isListeningToRemote && nextRoom.ktvSettings) {
         const sanitized = serializeKtvSettings(nextRoom.ktvSettings);
         if (!ktvSettingsEqual(this._lastAppliedKtvSettings, sanitized)) {
-          this._lastAppliedKtvSettings = sanitized;
           if (tab?.tabId && tab.active) {
-            await this._sendToBackground(MSG.UPDATE_SETTINGS, {
+            const applyRes = await this._sendToBackground(MSG.UPDATE_SETTINGS, {
               tabId: tab.tabId,
               settings: sanitized
             });
+            if (applyRes?.ok) {
+              this._lastAppliedKtvSettings = sanitized;
+            }
           }
         }
       }
@@ -20769,11 +20841,14 @@ var RoomController = class {
     const sessionId = buildSingerSessionId(roomId, myUid);
     const tab = await this.refreshActiveTab();
     if (tab?.tabId && tab.capturable && !tab.active) {
-      await this._sendToBackground(MSG.ENABLE_CAPTURE, {
+      const enableRes = await this._sendToBackground(MSG.ENABLE_CAPTURE, {
         tabId: tab.tabId,
         settings: serializeKtvSettings(room.ktvSettings || DEFAULT_SETTINGS)
       });
       await this.refreshActiveTab();
+      if (!enableRes?.ok) {
+        this.setError(this._formatLocalCaptureHint(enableRes?.error));
+      }
     } else if (tab?.tabId && tab.active && room.ktvSettings) {
       await this._sendToBackground(MSG.UPDATE_SETTINGS, {
         tabId: tab.tabId,
@@ -20884,20 +20959,35 @@ var RoomController = class {
       return;
     }
     const nextSettings = serializeKtvSettings(patch, room.ktvSettings || DEFAULT_SETTINGS);
-    this._lastAppliedKtvSettings = nextSettings;
-    if (activeTab?.tabId && activeTab.capturable) {
-      if (!activeTab.active) {
-        await this._sendToBackground(MSG.ENABLE_CAPTURE, {
-          tabId: activeTab.tabId,
+    const streamIdPromise = activeTab?.tabId && activeTab.capturable && !activeTab.active ? this._tryAcquireStreamIdForTab(activeTab.tabId) : null;
+    const targetTab = activeTab?.tabId ? activeTab : await this.refreshActiveTab();
+    if (targetTab?.tabId && targetTab.capturable) {
+      let captureRes;
+      if (!targetTab.active) {
+        const streamId = streamIdPromise ? await streamIdPromise : null;
+        const enablePayload = {
+          tabId: targetTab.tabId,
           settings: nextSettings
-        });
+        };
+        if (streamId) {
+          enablePayload.streamId = streamId;
+        }
+        captureRes = await this._sendToBackground(MSG.ENABLE_CAPTURE, enablePayload);
         await this.refreshActiveTab();
       } else {
-        await this._sendToBackground(MSG.UPDATE_SETTINGS, {
-          tabId: activeTab.tabId,
+        captureRes = await this._sendToBackground(MSG.UPDATE_SETTINGS, {
+          tabId: targetTab.tabId,
           settings: nextSettings
         });
       }
+      if (captureRes && captureRes.ok) {
+        this._lastAppliedKtvSettings = nextSettings;
+        this.clearError();
+      } else {
+        this.setError(this._formatLocalCaptureHint(captureRes?.error));
+      }
+    } else {
+      this.setError("\u627E\u4E0D\u5230\u53EF\u8655\u7406\u97F3\u8A0A\u7684 YouTube \u5206\u9801\uFF0C\u8ACB\u5148\u5207\u63DB\u81F3 YouTube \u64AD\u653E\u9801\u9762\u3002");
     }
     const db = getDbInstance();
     if (!db) return;
@@ -21310,6 +21400,9 @@ var el = {
   nowPlayingThumbFallback: document.getElementById("now-playing-thumb-fallback"),
   nowPlayingTitle: document.getElementById("now-playing-title"),
   nowPlayingRequester: document.getElementById("now-playing-requester"),
+  audioEngineStrip: document.getElementById("audio-engine-strip"),
+  audioEngineText: document.getElementById("audio-engine-text"),
+  activateAudioBtn: document.getElementById("activate-audio-btn"),
   controllerControls: document.getElementById("controller-controls"),
   playPauseBtn: document.getElementById("play-pause-btn"),
   nextSongBtn: document.getElementById("next-song-btn"),
@@ -21533,6 +21626,22 @@ function renderNowPlaying(state) {
     el.nowPlayingTitle.textContent = "\u5C1A\u672A\u9078\u64C7\u6B4C\u66F2";
     el.nowPlayingTitle.title = "";
     el.nowPlayingRequester.textContent = "\u5F9E\u4E0B\u65B9\u9EDE\u6B4C\u55AE\u65B0\u589E\u6B4C\u66F2\u5373\u53EF\u958B\u59CB";
+  }
+  if (el.audioEngineStrip && el.audioEngineText && el.activateAudioBtn) {
+    const tab = state.activeTab;
+    const isAudioActive = Boolean(tab?.active);
+    el.audioEngineStrip.hidden = isListeningRemote;
+    el.audioEngineStrip.dataset.active = String(isAudioActive);
+    if (isAudioActive) {
+      el.audioEngineText.textContent = "\u672C\u6A5F\u97F3\u6548\u5F15\u64CE\u5DF2\u555F\u7528\u30FB\u53BB\u4EBA\u8072\u8207\u5347\u964D Key \u5373\u6642\u751F\u6548";
+      el.activateAudioBtn.hidden = true;
+    } else if (tab?.capturable === false) {
+      el.audioEngineText.textContent = "\u8ACB\u5207\u63DB\u81F3 YouTube \u5206\u9801\u4EE5\u555F\u7528\u5373\u6642\u53BB\u4EBA\u8072\u8207\u5347\u964D Key";
+      el.activateAudioBtn.hidden = true;
+    } else {
+      el.audioEngineText.textContent = "\u672C\u6A5F\u97F3\u6548\u672A\u555F\u7528\uFF08\u9EDE\u64CA\u53F3\u5074\u6309\u9215\u6216\u53F3\u4E0A\u89D2\u64F4\u5145\u5716\u793A\u6388\u6B0A\uFF09";
+      el.activateAudioBtn.hidden = false;
+    }
   }
   el.controllerControls.hidden = !isController;
   el.listenerControls.hidden = isController;
@@ -21887,6 +21996,11 @@ function bindEvents() {
       controller.setError("\u5C1A\u672A\u8A2D\u5B9A\u7DB2\u9801\u9080\u8ACB\u9023\u7D50\u7DB2\u5740\u3002");
     }
   });
+  if (el.activateAudioBtn) {
+    el.activateAudioBtn.addEventListener("click", () => {
+      void controller.activateLocalAudio();
+    });
+  }
   el.playPauseBtn.addEventListener("click", () => {
     void controller.togglePlayPause();
   });

@@ -799,6 +799,14 @@ export function RoomView({ db, user, roomId, onExited }: RoomViewProps) {
                 <span className="control-hint">僅房主或目前主唱可調整播控與升降 Key</span>
               )}
             </div>
+
+            <p className="control-hint ktv-web-note">
+              {room.activeSingerUid &&
+              room.activeSingerUid !== user.uid &&
+              room.activeSingerSource === 'extension'
+                ? '目前正透過主唱端收聽即時去人聲／升降 Key 伴奏與歌聲。'
+                : '提示：網頁版僅同步包廂設定；受瀏覽器安全限制，即時去人聲與升降 Key 需在 YouTube 分頁使用「YouTube KTV」Chrome 擴充功能（或由擴充功能主唱上麥廣播）。'}
+            </p>
           </div>
         </section>
 

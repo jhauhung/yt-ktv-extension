@@ -63,6 +63,10 @@ const el = {
   nowPlayingTitle: document.getElementById('now-playing-title'),
   nowPlayingRequester: document.getElementById('now-playing-requester'),
 
+  audioEngineStrip: document.getElementById('audio-engine-strip'),
+  audioEngineText: document.getElementById('audio-engine-text'),
+  activateAudioBtn: document.getElementById('activate-audio-btn'),
+
   controllerControls: document.getElementById('controller-controls'),
   playPauseBtn: document.getElementById('play-pause-btn'),
   nextSongBtn: document.getElementById('next-song-btn'),
@@ -317,6 +321,24 @@ function renderNowPlaying(state) {
     el.nowPlayingTitle.textContent = '尚未選擇歌曲';
     el.nowPlayingTitle.title = '';
     el.nowPlayingRequester.textContent = '從下方點歌單新增歌曲即可開始';
+  }
+
+  // Local audio engine status strip (hidden while listening to a remote singer stream)
+  if (el.audioEngineStrip && el.audioEngineText && el.activateAudioBtn) {
+    const tab = state.activeTab;
+    const isAudioActive = Boolean(tab?.active);
+    el.audioEngineStrip.hidden = isListeningRemote;
+    el.audioEngineStrip.dataset.active = String(isAudioActive);
+    if (isAudioActive) {
+      el.audioEngineText.textContent = '本機音效引擎已啟用・去人聲與升降 Key 即時生效';
+      el.activateAudioBtn.hidden = true;
+    } else if (tab?.capturable === false) {
+      el.audioEngineText.textContent = '請切換至 YouTube 分頁以啟用即時去人聲與升降 Key';
+      el.activateAudioBtn.hidden = true;
+    } else {
+      el.audioEngineText.textContent = '本機音效未啟用（點擊右側按鈕或右上角擴充圖示授權）';
+      el.activateAudioBtn.hidden = false;
+    }
   }
 
   // Controller vs Listener UI
@@ -766,6 +788,11 @@ function bindEvents() {
   });
 
   // Now Playing & KTV controls
+  if (el.activateAudioBtn) {
+    el.activateAudioBtn.addEventListener('click', () => {
+      void controller.activateLocalAudio();
+    });
+  }
   el.playPauseBtn.addEventListener('click', () => {
     void controller.togglePlayPause();
   });

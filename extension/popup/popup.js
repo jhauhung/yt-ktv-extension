@@ -88,11 +88,40 @@ let state = {
 
 let currentWindowId = null;
 let pendingPatch = null;
+let pendingStreamIdPromise = null;
 let throttleTimerId = null;
 let isSendingUpdate = false;
 let isPowerActionPending = false;
 let activeSliderId = null;
 let rollbackSnapshot = null;
+
+async function acquireStreamIdForGesture() {
+  if (
+    state.active ||
+    !state.capturable ||
+    state.tabId === null ||
+    typeof chrome.tabCapture?.getMediaStreamId !== 'function'
+  ) {
+    return null;
+  }
+  try {
+    // Invoked synchronously before the first await so the user gesture is preserved.
+    const id = await chrome.tabCapture.getMediaStreamId({ targetTabId: state.tabId });
+    return typeof id === 'string' && id.trim().length > 0 ? id.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveOptionalStreamId(promise) {
+  if (!promise) return null;
+  try {
+    const id = await promise;
+    return typeof id === 'string' && id.trim().length > 0 ? id.trim() : null;
+  } catch {
+    return null;
+  }
+}
 
 function cloneState(source) {
   return {
@@ -324,17 +353,28 @@ async function flushPendingSettings() {
 
   const patchToSend = pendingPatch;
   pendingPatch = null;
+  const streamPromiseForThisBatch = pendingStreamIdPromise;
+  pendingStreamIdPromise = null;
   isSendingUpdate = true;
 
   const snapshotForThisBatch = rollbackSnapshot || cloneState(state);
 
   try {
-    const res = await sendToBackground({
+    const streamId = !state.active
+      ? await resolveOptionalStreamId(streamPromiseForThisBatch)
+      : null;
+
+    const payload = {
       type: MSG.UPDATE_SETTINGS,
       tabId: state.tabId,
       patch: patchToSend,
       autoStart: true,
-    });
+    };
+    if (streamId) {
+      payload.streamId = streamId;
+    }
+
+    const res = await sendToBackground(payload);
 
     if (res.ok) {
       rollbackSnapshot = null;
@@ -349,6 +389,7 @@ async function flushPendingSettings() {
       }
     } else {
       pendingPatch = null;
+      pendingStreamIdPromise = null;
       rollbackSnapshot = null;
       state = cloneState(snapshotForThisBatch);
       state.error = res.error || '無法套用音訊設定，請稍後再試。';
@@ -364,6 +405,11 @@ async function flushPendingSettings() {
 
 function queueSettingsUpdate(patch, { immediate = false } = {}) {
   if (!state.capturable || state.tabId === null) return;
+
+  // Grab tabCapture streamId synchronously inside the user gesture before any await/timer
+  if (!state.active && !pendingStreamIdPromise) {
+    pendingStreamIdPromise = acquireStreamIdForGesture();
+  }
 
   applyOptimisticPatch(patch);
   pendingPatch = pendingPatch ? { ...pendingPatch, ...patch } : { ...patch };
@@ -384,13 +430,16 @@ function queueSettingsUpdate(patch, { immediate = false } = {}) {
 async function handlePowerToggle() {
   if (!state.capturable || state.tabId === null || isPowerActionPending) return;
 
+  const turningOn = !state.active;
+  // Grab streamId synchronously inside the click gesture before any await
+  const streamIdPromise = turningOn ? acquireStreamIdForGesture() : null;
+
   // Flush any pending slider changes before toggling power
   if (pendingPatch) {
     await flushPendingSettings();
   }
 
   const snapshot = cloneState(state);
-  const turningOn = !state.active;
 
   isPowerActionPending = true;
   state.captureState = turningOn ? CAPTURE_STATES.STARTING : CAPTURE_STATES.STOPPING;
@@ -398,10 +447,18 @@ async function handlePowerToggle() {
   render();
 
   try {
-    const res = await sendToBackground({
+    const payload = {
       type: turningOn ? MSG.ENABLE_CAPTURE : MSG.DISABLE_CAPTURE,
       tabId: state.tabId,
-    });
+    };
+    if (turningOn) {
+      const streamId = await resolveOptionalStreamId(streamIdPromise);
+      if (streamId) {
+        payload.streamId = streamId;
+      }
+    }
+
+    const res = await sendToBackground(payload);
 
     if (res.ok) {
       const normalized = normalizeBackgroundState(res);
@@ -561,28 +618,56 @@ async function loadShortcuts() {
 
 async function handleOpenSidePanel() {
   try {
+    // Synchronously start both sidePanel.open and tabCapture streamId acquisition inside the user click gesture
+    const shouldPreCapture =
+      state.capturable && !state.active && state.tabId !== null;
+    const streamIdPromise = shouldPreCapture ? acquireStreamIdForGesture() : null;
+
+    let opened = false;
     if (typeof chrome.sidePanel?.open === 'function') {
       if (typeof currentWindowId === 'number') {
         await chrome.sidePanel.open({ windowId: currentWindowId });
-        window.close();
-        return;
+        opened = true;
+      } else {
+        const currentWindow = await chrome.windows.getCurrent();
+        if (typeof currentWindow?.id === 'number') {
+          await chrome.sidePanel.open({ windowId: currentWindow.id });
+          opened = true;
+        }
       }
-      const currentWindow = await chrome.windows.getCurrent();
-      if (typeof currentWindow?.id === 'number') {
-        await chrome.sidePanel.open({ windowId: currentWindow.id });
-        window.close();
+    }
+
+    if (!opened) {
+      const res = await sendToBackground({
+        type: MSG.OPEN_SIDEPANEL,
+        windowId: currentWindowId,
+      });
+      if (res?.ok) {
+        opened = true;
+      } else {
+        setAlert(res?.error || '無法開啟多人 K 歌房側邊欄。');
         return;
       }
     }
-    const res = await sendToBackground({
-      type: MSG.OPEN_SIDEPANEL,
-      windowId: currentWindowId,
-    });
-    if (res?.ok) {
-      window.close();
-    } else {
-      setAlert(res?.error || '無法開啟多人 K 歌房側邊欄。');
+
+    if (shouldPreCapture) {
+      try {
+        const streamId = await resolveOptionalStreamId(streamIdPromise);
+        const enablePayload = {
+          type: MSG.ENABLE_CAPTURE,
+          tabId: state.tabId,
+          settings: state.settings,
+        };
+        if (streamId) {
+          enablePayload.streamId = streamId;
+        }
+        await sendToBackground(enablePayload);
+      } catch {
+        // Non-fatal: side panel is already open and shows audio status.
+      }
     }
+
+    window.close();
   } catch (err) {
     setAlert(err?.message || '無法開啟多人 K 歌房側邊欄。');
   }

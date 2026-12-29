@@ -540,7 +540,7 @@ async function buildTabStatePayload(tab, session, errorOverride = undefined) {
 // Core Capture State Machine Operations
 // ---------------------------------------------------------------------------
 
-async function startCaptureForTab(tabId, patch = null) {
+async function startCaptureForTab(tabId, patch = null, preAcquiredStreamId = null) {
   const tab = await resolveTargetTab(tabId);
   if (!tab || normalizeTabId(tab.id) === null) {
     return { ok: false, error: '找不到目標分頁，請重新開啟分頁後再試。' };
@@ -631,8 +631,14 @@ async function startCaptureForTab(tabId, patch = null) {
   }
 
   try {
-    // Step 2: Ensure offscreen document is created and ready BEFORE requesting streamId.
+    // Step 2: Ensure offscreen document is created and ready BEFORE consuming streamId.
     await ensureOffscreenDocument();
+
+    const callerStreamId =
+      typeof preAcquiredStreamId === 'string' && preAcquiredStreamId.trim().length > 0
+        ? preAcquiredStreamId.trim()
+        : null;
+    let cleanedOwnPipeline = false;
 
     // Step 3: Check whether another extension/client is already capturing this tab.
     if (typeof chrome.tabCapture.getCapturedTabs === 'function') {
@@ -645,37 +651,64 @@ async function startCaptureForTab(tabId, patch = null) {
       if (activeCapture) {
         const offscreenTabIds = await getOffscreenActiveTabIds();
         if (!offscreenTabIds.includes(targetTabId)) {
-          throw new Error('此分頁正在被其他程式擷取音訊，請先停止後再試。');
-        }
-        // Clean up any leftover pipeline owned by our own offscreen document before re-capturing.
-        try {
-          await chrome.runtime.sendMessage({
-            target: TARGETS.OFFSCREEN,
-            type: MSG.STOP_CAPTURE,
-            tabId: targetTabId,
-          });
-        } catch {
-          // Ignore cleanup errors and proceed.
+          if (!callerStreamId) {
+            throw new Error('此分頁正在被其他程式擷取音訊，請先停止後再試。');
+          }
+        } else {
+          // Clean up any leftover pipeline owned by our own offscreen document before re-capturing.
+          cleanedOwnPipeline = true;
+          try {
+            await chrome.runtime.sendMessage({
+              target: TARGETS.OFFSCREEN,
+              type: MSG.STOP_CAPTURE,
+              tabId: targetTabId,
+            });
+          } catch {
+            // Ignore cleanup errors and proceed.
+          }
         }
       }
     }
 
-    // Step 4: Obtain short-lived MediaStream ID.
-    const streamId = await chrome.tabCapture.getMediaStreamId({
-      targetTabId,
-    });
+    // Step 4: Use gesture-acquired streamId if available, otherwise request one from tabCapture.
+    let streamId = !cleanedOwnPipeline ? callerStreamId : null;
+    if (!streamId) {
+      streamId = await chrome.tabCapture.getMediaStreamId({
+        targetTabId,
+      });
+    }
     if (!streamId) {
       throw new Error('無法取得分頁音訊串流代碼，請再試一次。');
     }
 
     // Step 5: Immediately hand off streamId + initial settings to offscreen document.
-    const startResponse = await chrome.runtime.sendMessage({
+    let startResponse = await chrome.runtime.sendMessage({
       target: TARGETS.OFFSCREEN,
       type: MSG.START_CAPTURE,
       tabId: targetTabId,
       streamId,
       settings: initialSettings,
     });
+
+    // If a pre-acquired streamId was stale/invalid, retry once with a fresh SW streamId.
+    if (!startResponse?.ok && callerStreamId && streamId === callerStreamId) {
+      try {
+        const fallbackStreamId = await chrome.tabCapture.getMediaStreamId({
+          targetTabId,
+        });
+        if (fallbackStreamId) {
+          startResponse = await chrome.runtime.sendMessage({
+            target: TARGETS.OFFSCREEN,
+            type: MSG.START_CAPTURE,
+            tabId: targetTabId,
+            streamId: fallbackStreamId,
+            settings: initialSettings,
+          });
+        }
+      } catch {
+        // Keep original startResponse error if fallback fails.
+      }
+    }
 
     if (!startResponse?.ok) {
       throw new Error(startResponse?.error || '無法啟動音訊處理引擎。');
@@ -860,7 +893,8 @@ async function handleGetTabState(message) {
 
 async function handleEnableCapture(message) {
   const patch = message?.patch ?? message?.settings ?? null;
-  return startCaptureForTab(message?.tabId, patch);
+  const streamId = typeof message?.streamId === 'string' ? message.streamId : null;
+  return startCaptureForTab(message?.tabId, patch, streamId);
 }
 
 async function handleDisableCapture(message) {
@@ -876,6 +910,7 @@ async function handleUpdateSettings(message) {
   const targetTabId = tab.id;
   const patch = message?.patch ?? message?.settings ?? {};
   const autoStart = message?.autoStart !== false;
+  const streamId = typeof message?.streamId === 'string' ? message.streamId : null;
 
   const session = await reconcileTabSession(targetTabId);
   const currentState = session?.captureState ?? CAPTURE_STATES.IDLE;
@@ -890,7 +925,7 @@ async function handleUpdateSettings(message) {
 
   if (currentState === CAPTURE_STATES.IDLE) {
     if (autoStart) {
-      return startCaptureForTab(targetTabId, patch);
+      return startCaptureForTab(targetTabId, patch, streamId);
     }
 
     const videoId = parseYouTubeVideoId(tab.url);
@@ -1268,7 +1303,32 @@ async function handleOpenSidePanel(message, sender) {
 }
 
 async function handleGetActiveTabInfo(message) {
-  const tab = await resolveTargetTab(message?.tabId);
+  let tab = await resolveTargetTab(message?.tabId);
+  if (
+    message?.preferYouTube &&
+    normalizeTabId(message?.tabId) === null &&
+    (!tab || !isYouTubePageKind(getPageKind(tab.url)))
+  ) {
+    const offscreenTabIds = await getOffscreenActiveTabIds();
+    const focusedIsCaptured = tab && offscreenTabIds.includes(tab.id);
+    if (!focusedIsCaptured) {
+      // First prefer an already-captured tab so KTV room controls stay bound to it
+      for (const capturedId of offscreenTabIds) {
+        const capturedTab = await resolveTargetTab(capturedId);
+        if (capturedTab && normalizeTabId(capturedTab.id) !== null) {
+          tab = capturedTab;
+          break;
+        }
+      }
+      // Otherwise prefer a YouTube tab in the current/last-focused window
+      if (!tab || (!offscreenTabIds.includes(tab.id) && !isYouTubePageKind(getPageKind(tab.url)))) {
+        const ytTab = await resolveYouTubeTab(null);
+        if (ytTab && normalizeTabId(ytTab.id) !== null) {
+          tab = ytTab;
+        }
+      }
+    }
+  }
   if (!tab || normalizeTabId(tab.id) === null) {
     return { ok: false, error: '找不到目前作用中的分頁。' };
   }
