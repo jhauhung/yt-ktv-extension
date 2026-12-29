@@ -1,0 +1,60 @@
+{
+  "manifest_version": 3,
+  "minimum_chrome_version": "116",
+  "name": "YouTube KTV — 去人聲 & 升降 Key",
+  "version": "1.0.0",
+  "description": "即時去除 YouTube 與網頁音訊人聲，並支援 ±12 半音不變速升降 Key 與歌曲記憶。",
+  "permissions": [
+    "tabCapture",
+    "offscreen",
+    "storage",
+    "tabs"
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  },
+  "background": {
+    "service_worker": "background/service-worker.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_title": "YouTube KTV — 去人聲 & 升降 Key",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "commands": {
+    "toggle-vocal-remover": {
+      "suggested_key": {
+        "default": "Alt+Shift+V"
+      },
+      "description": "切換去人聲開關"
+    },
+    "pitch-up": {
+      "suggested_key": {
+        "default": "Alt+Shift+Up"
+      },
+      "description": "升 1 個半音 (+1 Key)"
+    },
+    "pitch-down": {
+      "suggested_key": {
+        "default": "Alt+Shift+Down"
+      },
+      "description": "降 1 個半音 (-1 Key)"
+    },
+    "reset-audio": {
+      "suggested_key": {
+        "default": "Alt+Shift+R"
+      },
+      "description": "還原原曲 (原調＋關閉去人聲)"
+    }
+  }
+}

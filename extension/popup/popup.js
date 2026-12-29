@@ -1,0 +1,707 @@
+import {
+  CAPTURE_STATES,
+  DEFAULT_SETTINGS,
+  MSG,
+  TARGETS,
+  sanitizeSettings,
+} from '../shared/constants.js';
+import { formatPitchLabel } from '../shared/state-helpers.js';
+
+const SLIDER_THROTTLE_MS = 40;
+
+const PAGE_KIND_LABELS = Object.freeze({
+  youtube: 'YouTube',
+  'youtube-music': 'YT Music',
+  'youtube-shorts': 'Shorts',
+  web: '網頁音訊',
+  restricted: '不支援',
+});
+
+const FALLBACK_SHORTCUT_DESCRIPTIONS = Object.freeze({
+  'toggle-vocal-remover': '切換去人聲開關',
+  'pitch-up': '升 1 個半音 (+1 Key)',
+  'pitch-down': '降 1 個半音 (-1 Key)',
+  'reset-audio': '還原原曲',
+});
+
+const el = {
+  shell: document.getElementById('popup-shell'),
+  pageBadge: document.getElementById('page-badge'),
+  statusDot: document.getElementById('status-dot'),
+  powerBtn: document.getElementById('power-btn'),
+  trackTitle: document.getElementById('track-title'),
+  alertBanner: document.getElementById('alert-banner'),
+  alertMessage: document.getElementById('alert-message'),
+
+  vocalCard: document.getElementById('vocal-card'),
+  vocalToggle: document.getElementById('vocal-toggle'),
+  vocalStrength: document.getElementById('vocal-strength'),
+  vocalStrengthValue: document.getElementById('vocal-strength-value'),
+
+  pitchCard: document.getElementById('pitch-card'),
+  pitchDownBtn: document.getElementById('pitch-down-btn'),
+  pitchReadout: document.getElementById('pitch-readout'),
+  pitchReadoutValue: document.getElementById('pitch-readout-value'),
+  pitchUpBtn: document.getElementById('pitch-up-btn'),
+  pitchSlider: document.getElementById('pitch-slider'),
+
+  memoryBar: document.getElementById('memory-bar'),
+  memoryText: document.getElementById('memory-text'),
+  clearMemoryBtn: document.getElementById('clear-memory-btn'),
+
+  bassPreserve: document.getElementById('bass-preserve'),
+  bassPreserveValue: document.getElementById('bass-preserve-value'),
+  bassCutoff: document.getElementById('bass-cutoff'),
+  bassCutoffValue: document.getElementById('bass-cutoff-value'),
+  formantToggle: document.getElementById('formant-toggle'),
+  outputGain: document.getElementById('output-gain'),
+  outputGainValue: document.getElementById('output-gain-value'),
+
+  shortcutsList: document.getElementById('shortcuts-list'),
+  openShortcutsBtn: document.getElementById('open-shortcuts-btn'),
+  resetBtn: document.getElementById('reset-btn'),
+};
+
+const ALL_SLIDERS = [
+  el.vocalStrength,
+  el.pitchSlider,
+  el.bassPreserve,
+  el.bassCutoff,
+  el.outputGain,
+];
+
+let state = {
+  tabId: null,
+  captureState: CAPTURE_STATES.IDLE,
+  active: false,
+  settings: { ...DEFAULT_SETTINGS },
+  videoId: null,
+  pageKind: 'web',
+  title: '',
+  hasSavedMemory: false,
+  savedEntry: null,
+  capturable: true,
+  unsupportedReason: '',
+  error: '',
+};
+
+let pendingPatch = null;
+let throttleTimerId = null;
+let isSendingUpdate = false;
+let isPowerActionPending = false;
+let activeSliderId = null;
+let rollbackSnapshot = null;
+
+function cloneState(source) {
+  return {
+    ...source,
+    settings: { ...source.settings },
+  };
+}
+
+function syncSliderVisual(slider, ariaText) {
+  if (!slider) return;
+  slider.style.setProperty('--attr-min', slider.min || '0');
+  slider.style.setProperty('--attr-max', slider.max || '100');
+  slider.style.setProperty('--control-value', slider.value);
+  if (typeof ariaText === 'string') {
+    slider.setAttribute('aria-valuetext', ariaText);
+  }
+}
+
+function setAlert(message) {
+  const text = typeof message === 'string' ? message.trim() : '';
+  if (!text) {
+    el.alertBanner.hidden = true;
+    el.alertMessage.textContent = '';
+    return;
+  }
+  el.alertMessage.textContent = text;
+  el.alertBanner.hidden = false;
+}
+
+function normalizeBackgroundState(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+  const source = payload.state && typeof payload.state === 'object' ? payload.state : payload;
+  const nextCaptureState = source.captureState || (source.active ? CAPTURE_STATES.ACTIVE : CAPTURE_STATES.IDLE);
+  const nextActive = typeof source.active === 'boolean'
+    ? source.active
+    : nextCaptureState === CAPTURE_STATES.ACTIVE;
+
+  return {
+    tabId: source.tabId ?? state.tabId,
+    captureState: nextCaptureState,
+    active: nextActive,
+    settings: sanitizeSettings(source.settings, state.settings),
+    videoId: source.videoId !== undefined ? source.videoId : state.videoId,
+    pageKind: source.pageKind || state.pageKind || 'web',
+    title: typeof source.title === 'string' ? source.title : state.title,
+    hasSavedMemory:
+      typeof source.hasSavedMemory === 'boolean'
+        ? source.hasSavedMemory
+        : Boolean(source.savedEntry),
+    savedEntry: source.savedEntry !== undefined ? source.savedEntry : state.savedEntry,
+    capturable: typeof source.capturable === 'boolean' ? source.capturable : state.capturable,
+    unsupportedReason:
+      source.unsupportedReason !== undefined
+        ? source.unsupportedReason || ''
+        : state.unsupportedReason,
+    error: typeof source.error === 'string' ? source.error : '',
+  };
+}
+
+function render(options = {}) {
+  const { skipActiveSlider = false } = options;
+  const s = sanitizeSettings(state.settings);
+  const isTransitioning =
+    state.captureState === CAPTURE_STATES.STARTING ||
+    state.captureState === CAPTURE_STATES.STOPPING;
+  const controlsDisabled = !state.capturable || state.tabId === null;
+
+  // Shell state
+  el.shell.dataset.captureState = state.captureState;
+
+  // Page badge
+  const kind = state.capturable ? state.pageKind || 'web' : 'restricted';
+  el.pageBadge.dataset.kind = kind;
+  el.pageBadge.textContent = PAGE_KIND_LABELS[kind] || PAGE_KIND_LABELS.web;
+
+  // Power button
+  el.powerBtn.disabled = controlsDisabled || isTransitioning || isPowerActionPending;
+  el.powerBtn.setAttribute('aria-pressed', String(state.active));
+  if (state.captureState === CAPTURE_STATES.STARTING) {
+    el.powerBtn.textContent = '啟用中…';
+  } else if (state.captureState === CAPTURE_STATES.STOPPING) {
+    el.powerBtn.textContent = '停用中…';
+  } else {
+    el.powerBtn.textContent = state.active ? '停用' : '啟用';
+  }
+
+  // Track title
+  const displayTitle = state.title || (state.capturable ? '目前分頁' : '此頁面不支援音訊處理');
+  el.trackTitle.textContent = displayTitle;
+  el.trackTitle.title = displayTitle;
+
+  // Alert banner
+  if (!state.capturable) {
+    setAlert(state.unsupportedReason || '此頁面受瀏覽器安全限制，無法擷取音訊。');
+  } else if (state.error) {
+    setAlert(state.error);
+  } else {
+    setAlert('');
+  }
+
+  // Vocal remover card
+  el.vocalCard.dataset.vocalActive = String(s.vocalRemovalEnabled);
+  el.vocalToggle.checked = s.vocalRemovalEnabled;
+  el.vocalToggle.disabled = controlsDisabled;
+
+  const vocalPct = Math.round(s.vocalStrength * 100);
+  if (!(skipActiveSlider && activeSliderId === el.vocalStrength.id)) {
+    el.vocalStrength.value = String(vocalPct);
+  }
+  el.vocalStrength.disabled = controlsDisabled;
+  el.vocalStrengthValue.textContent = `${vocalPct}%`;
+  syncSliderVisual(el.vocalStrength, `${vocalPct}%`);
+
+  // Pitch shift card
+  const pitch = s.pitchSemitones;
+  const pitchLabel = formatPitchLabel(pitch);
+  el.pitchCard.dataset.pitchShifted = String(pitch !== 0);
+  el.pitchReadoutValue.textContent = pitchLabel;
+  el.pitchReadout.setAttribute('aria-label', `目前音高：${pitchLabel}，點擊恢復原調`);
+  el.pitchReadout.disabled = controlsDisabled;
+  el.pitchDownBtn.disabled = controlsDisabled || pitch <= -12;
+  el.pitchUpBtn.disabled = controlsDisabled || pitch >= 12;
+
+  if (!(skipActiveSlider && activeSliderId === el.pitchSlider.id)) {
+    el.pitchSlider.value = String(pitch);
+  }
+  el.pitchSlider.disabled = controlsDisabled;
+  syncSliderVisual(el.pitchSlider, pitchLabel);
+
+  // Song memory bar (only when YouTube videoId exists)
+  if (state.videoId) {
+    el.memoryBar.hidden = false;
+    el.memoryBar.dataset.saved = String(state.hasSavedMemory);
+    el.memoryText.textContent = state.hasSavedMemory
+      ? '已自動記憶此曲設定'
+      : '調整後將自動記憶此曲設定';
+    el.clearMemoryBtn.disabled = controlsDisabled || !state.hasSavedMemory;
+  } else {
+    el.memoryBar.hidden = true;
+  }
+
+  // Advanced controls
+  const bassPct = Math.round(s.bassPreserve * 100);
+  if (!(skipActiveSlider && activeSliderId === el.bassPreserve.id)) {
+    el.bassPreserve.value = String(bassPct);
+  }
+  el.bassPreserve.disabled = controlsDisabled;
+  el.bassPreserveValue.textContent = `${bassPct}%`;
+  syncSliderVisual(el.bassPreserve, `${bassPct}%`);
+
+  const cutoffHz = Math.round(s.bassCutoffHz);
+  if (!(skipActiveSlider && activeSliderId === el.bassCutoff.id)) {
+    el.bassCutoff.value = String(cutoffHz);
+  }
+  el.bassCutoff.disabled = controlsDisabled;
+  el.bassCutoffValue.textContent = `${cutoffHz} Hz`;
+  syncSliderVisual(el.bassCutoff, `${cutoffHz} Hz`);
+
+  el.formantToggle.checked = s.formantCompensation;
+  el.formantToggle.disabled = controlsDisabled;
+
+  const gainPct = Math.round(s.outputGain * 100);
+  if (!(skipActiveSlider && activeSliderId === el.outputGain.id)) {
+    el.outputGain.value = String(gainPct);
+  }
+  el.outputGain.disabled = controlsDisabled;
+  el.outputGainValue.textContent = `${gainPct}%`;
+  syncSliderVisual(el.outputGain, `${gainPct}%`);
+
+  // Footer reset button
+  el.resetBtn.disabled = controlsDisabled;
+}
+
+async function sendToBackground(payload) {
+  try {
+    const response = await chrome.runtime.sendMessage({
+      target: TARGETS.BACKGROUND,
+      ...payload,
+    });
+    if (!response) {
+      return { ok: false, error: '無法連線至背景服務，請重新開啟面板再試。' };
+    }
+    return response;
+  } catch (err) {
+    return {
+      ok: false,
+      error: err?.message || '與背景服務通訊時發生錯誤。',
+    };
+  }
+}
+
+async function refreshTabState() {
+  if (state.tabId === null) return;
+  const res = await sendToBackground({
+    type: MSG.GET_TAB_STATE,
+    tabId: state.tabId,
+  });
+
+  if (res.ok) {
+    const normalized = normalizeBackgroundState(res);
+    if (normalized) {
+      state = normalized;
+      render({ skipActiveSlider: Boolean(activeSliderId) });
+    }
+  } else {
+    state.error = res.error || '無法取得目前分頁狀態。';
+    render();
+  }
+}
+
+function applyOptimisticPatch(patch) {
+  if (!rollbackSnapshot) {
+    rollbackSnapshot = cloneState(state);
+  }
+  state.settings = sanitizeSettings(patch, state.settings);
+  state.error = '';
+  render({ skipActiveSlider: Boolean(activeSliderId) });
+}
+
+async function flushPendingSettings() {
+  if (throttleTimerId !== null) {
+    clearTimeout(throttleTimerId);
+    throttleTimerId = null;
+  }
+
+  if (isSendingUpdate || !pendingPatch || state.tabId === null || !state.capturable) {
+    return;
+  }
+
+  const patchToSend = pendingPatch;
+  pendingPatch = null;
+  isSendingUpdate = true;
+
+  const snapshotForThisBatch = rollbackSnapshot || cloneState(state);
+
+  try {
+    const res = await sendToBackground({
+      type: MSG.UPDATE_SETTINGS,
+      tabId: state.tabId,
+      patch: patchToSend,
+      autoStart: true,
+    });
+
+    if (res.ok) {
+      rollbackSnapshot = null;
+      const normalized = normalizeBackgroundState(res);
+      if (normalized) {
+        if (pendingPatch) {
+          // Keep user's newer unsent local edits on top of server metadata
+          normalized.settings = sanitizeSettings(pendingPatch, normalized.settings);
+        }
+        state = normalized;
+        render({ skipActiveSlider: Boolean(activeSliderId) });
+      }
+    } else {
+      pendingPatch = null;
+      rollbackSnapshot = null;
+      state = cloneState(snapshotForThisBatch);
+      state.error = res.error || '無法套用音訊設定，請稍後再試。';
+      render();
+    }
+  } finally {
+    isSendingUpdate = false;
+    if (pendingPatch) {
+      await flushPendingSettings();
+    }
+  }
+}
+
+function queueSettingsUpdate(patch, { immediate = false } = {}) {
+  if (!state.capturable || state.tabId === null) return;
+
+  applyOptimisticPatch(patch);
+  pendingPatch = pendingPatch ? { ...pendingPatch, ...patch } : { ...patch };
+
+  if (immediate) {
+    void flushPendingSettings();
+    return;
+  }
+
+  if (throttleTimerId === null) {
+    throttleTimerId = setTimeout(() => {
+      throttleTimerId = null;
+      void flushPendingSettings();
+    }, SLIDER_THROTTLE_MS);
+  }
+}
+
+async function handlePowerToggle() {
+  if (!state.capturable || state.tabId === null || isPowerActionPending) return;
+
+  // Flush any pending slider changes before toggling power
+  if (pendingPatch) {
+    await flushPendingSettings();
+  }
+
+  const snapshot = cloneState(state);
+  const turningOn = !state.active;
+
+  isPowerActionPending = true;
+  state.captureState = turningOn ? CAPTURE_STATES.STARTING : CAPTURE_STATES.STOPPING;
+  state.error = '';
+  render();
+
+  try {
+    const res = await sendToBackground({
+      type: turningOn ? MSG.ENABLE_CAPTURE : MSG.DISABLE_CAPTURE,
+      tabId: state.tabId,
+    });
+
+    if (res.ok) {
+      const normalized = normalizeBackgroundState(res);
+      if (normalized) {
+        state = normalized;
+      }
+    } else {
+      state = cloneState(snapshot);
+      state.error = res.error || (turningOn ? '無法啟用音訊處理。' : '無法停用音訊處理。');
+    }
+  } finally {
+    isPowerActionPending = false;
+    render();
+  }
+}
+
+async function handleResetSettings() {
+  if (!state.capturable || state.tabId === null) return;
+
+  if (throttleTimerId !== null) {
+    clearTimeout(throttleTimerId);
+    throttleTimerId = null;
+  }
+  pendingPatch = null;
+
+  const snapshot = cloneState(state);
+  state.settings = { ...DEFAULT_SETTINGS };
+  state.error = '';
+  render();
+
+  const res = await sendToBackground({
+    type: MSG.RESET_SETTINGS,
+    tabId: state.tabId,
+  });
+
+  if (res.ok) {
+    const normalized = normalizeBackgroundState(res);
+    if (normalized) {
+      state = normalized;
+    }
+  } else {
+    state = cloneState(snapshot);
+    state.error = res.error || '還原設定失敗。';
+  }
+  render();
+}
+
+async function handleClearMemory() {
+  if (!state.capturable || state.tabId === null || !state.videoId) return;
+
+  if (throttleTimerId !== null) {
+    clearTimeout(throttleTimerId);
+    throttleTimerId = null;
+  }
+  pendingPatch = null;
+
+  const snapshot = cloneState(state);
+  state.hasSavedMemory = false;
+  state.savedEntry = null;
+  state.settings = { ...DEFAULT_SETTINGS };
+  state.error = '';
+  render();
+
+  const res = await sendToBackground({
+    type: MSG.CLEAR_SONG_MEMORY,
+    tabId: state.tabId,
+    resetToDefault: true,
+  });
+
+  if (res.ok) {
+    const normalized = normalizeBackgroundState(res);
+    if (normalized) {
+      state = normalized;
+    }
+  } else {
+    state = cloneState(snapshot);
+    state.error = res.error || '清除歌曲記憶失敗。';
+  }
+  render();
+}
+
+function stepPitch(delta) {
+  if (!state.capturable || state.tabId === null) return;
+  const current = sanitizeSettings(state.settings).pitchSemitones;
+  const next = sanitizeSettings({ pitchSemitones: current + delta }).pitchSemitones;
+  if (next === current && state.active) return;
+  queueSettingsUpdate({ pitchSemitones: next }, { immediate: true });
+}
+
+function bindSlider(slider, { toPatch, formatText }) {
+  slider.addEventListener('pointerdown', () => {
+    activeSliderId = slider.id;
+  });
+
+  const endDrag = () => {
+    if (activeSliderId === slider.id) {
+      activeSliderId = null;
+    }
+  };
+  slider.addEventListener('pointerup', endDrag);
+  slider.addEventListener('pointercancel', endDrag);
+  slider.addEventListener('blur', endDrag);
+
+  slider.addEventListener('input', () => {
+    const rawNum = Number(slider.value);
+    syncSliderVisual(slider, formatText(rawNum));
+    queueSettingsUpdate(toPatch(rawNum), { immediate: false });
+  });
+
+  slider.addEventListener('change', () => {
+    activeSliderId = null;
+    const rawNum = Number(slider.value);
+    syncSliderVisual(slider, formatText(rawNum));
+    queueSettingsUpdate(toPatch(rawNum), { immediate: true });
+  });
+}
+
+async function loadShortcuts() {
+  if (!chrome.commands?.getAll) return;
+
+  try {
+    const commands = await chrome.commands.getAll();
+    el.shortcutsList.textContent = '';
+
+    const visibleCommands = commands.filter(
+      (cmd) => cmd.name && cmd.name !== '_execute_action',
+    );
+
+    if (visibleCommands.length === 0) {
+      const li = document.createElement('li');
+      li.className = 'shortcut-item';
+      li.textContent = '尚未設定快捷鍵';
+      el.shortcutsList.appendChild(li);
+      return;
+    }
+
+    for (const cmd of visibleCommands) {
+      const li = document.createElement('li');
+      li.className = 'shortcut-item';
+
+      const desc = document.createElement('span');
+      desc.className = 'shortcut-desc';
+      desc.textContent =
+        cmd.description || FALLBACK_SHORTCUT_DESCRIPTIONS[cmd.name] || cmd.name;
+
+      const kbd = document.createElement('kbd');
+      kbd.className = cmd.shortcut ? 'shortcut-key' : 'shortcut-key unset';
+      kbd.textContent = cmd.shortcut || '未設定';
+
+      li.append(desc, kbd);
+      el.shortcutsList.appendChild(li);
+    }
+  } catch {
+    // Non-critical if commands API is unavailable in a test harness
+  }
+}
+
+function bindEvents() {
+  el.powerBtn.addEventListener('click', () => {
+    void handlePowerToggle();
+  });
+
+  el.vocalToggle.addEventListener('change', () => {
+    queueSettingsUpdate(
+      { vocalRemovalEnabled: el.vocalToggle.checked },
+      { immediate: true },
+    );
+  });
+
+  bindSlider(el.vocalStrength, {
+    toPatch: (val) => ({ vocalStrength: val / 100 }),
+    formatText: (val) => `${Math.round(val)}%`,
+  });
+
+  el.pitchDownBtn.addEventListener('click', () => stepPitch(-1));
+  el.pitchUpBtn.addEventListener('click', () => stepPitch(1));
+  el.pitchReadout.addEventListener('click', () => {
+    if (!state.capturable || state.tabId === null) return;
+    if (sanitizeSettings(state.settings).pitchSemitones === 0) return;
+    queueSettingsUpdate({ pitchSemitones: 0 }, { immediate: true });
+  });
+
+  bindSlider(el.pitchSlider, {
+    toPatch: (val) => ({ pitchSemitones: val }),
+    formatText: (val) => formatPitchLabel(val),
+  });
+
+  el.clearMemoryBtn.addEventListener('click', () => {
+    void handleClearMemory();
+  });
+
+  bindSlider(el.bassPreserve, {
+    toPatch: (val) => ({ bassPreserve: val / 100 }),
+    formatText: (val) => `${Math.round(val)}%`,
+  });
+
+  bindSlider(el.bassCutoff, {
+    toPatch: (val) => ({ bassCutoffHz: val }),
+    formatText: (val) => `${Math.round(val)} Hz`,
+  });
+
+  el.formantToggle.addEventListener('change', () => {
+    queueSettingsUpdate(
+      { formantCompensation: el.formantToggle.checked },
+      { immediate: true },
+    );
+  });
+
+  bindSlider(el.outputGain, {
+    toPatch: (val) => ({ outputGain: val / 100 }),
+    formatText: (val) => `${Math.round(val)}%`,
+  });
+
+  el.openShortcutsBtn.addEventListener('click', async () => {
+    try {
+      await chrome.tabs.create({ url: 'chrome://extensions/shortcuts' });
+    } catch (err) {
+      setAlert(err?.message || '無法開啟快捷鍵設定頁面。');
+    }
+  });
+
+  el.resetBtn.addEventListener('click', () => {
+    void handleResetSettings();
+  });
+
+  // Popup keyboard convenience without interfering with native slider/input controls
+  document.addEventListener('keydown', (event) => {
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (!state.capturable || state.tabId === null) return;
+
+    const target = event.target;
+    if (
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      target instanceof HTMLSelectElement
+    ) {
+      return;
+    }
+
+    if (event.key === 'ArrowUp' || event.key === '+' || event.key === '=') {
+      event.preventDefault();
+      stepPitch(1);
+    } else if (event.key === 'ArrowDown' || event.key === '-' || event.key === '_') {
+      event.preventDefault();
+      stepPitch(-1);
+    }
+  });
+
+  // Stay in sync with background state changes (e.g., keyboard shortcuts, SPA navigation)
+  if (chrome.runtime?.onMessage) {
+    chrome.runtime.onMessage.addListener((message) => {
+      if (!message || message.type !== MSG.STATE_CHANGED) return;
+      if (message.target && message.target !== TARGETS.POPUP) return;
+
+      const msgTabId = message.tabId ?? message.state?.tabId;
+      if (state.tabId !== null && msgTabId !== undefined && msgTabId !== state.tabId) {
+        return;
+      }
+
+      const normalized = normalizeBackgroundState(message);
+      if (normalized) {
+        if (pendingPatch) {
+          normalized.settings = sanitizeSettings(pendingPatch, normalized.settings);
+        }
+        state = normalized;
+        render({ skipActiveSlider: Boolean(activeSliderId) });
+      }
+    });
+  }
+}
+
+async function init() {
+  // Initialize slider CSS custom properties immediately before async hydration
+  for (const slider of ALL_SLIDERS) {
+    syncSliderVisual(slider);
+  }
+
+  bindEvents();
+
+  try {
+    const [activeTab] = await chrome.tabs.query({
+      active: true,
+      currentWindow: true,
+    });
+
+    if (!activeTab || typeof activeTab.id !== 'number') {
+      state.capturable = false;
+      state.unsupportedReason = '找不到作用中的分頁。';
+      render();
+      await loadShortcuts();
+      return;
+    }
+
+    state.tabId = activeTab.id;
+    await Promise.all([refreshTabState(), loadShortcuts()]);
+  } catch (err) {
+    state.capturable = false;
+    state.unsupportedReason = err?.message || '初始化面板時發生錯誤。';
+    render();
+  }
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  void init();
+});

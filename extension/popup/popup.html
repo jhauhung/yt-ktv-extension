@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>YouTube KTV — 去人聲 &amp; 升降 Key</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="popup-shell" id="popup-shell" data-capture-state="idle">
+      <header class="popup-header">
+        <div class="header-top">
+          <div class="brand-group">
+            <span class="brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M9 18V5l12-2v13" />
+                <circle cx="6" cy="18" r="3" />
+                <circle cx="18" cy="16" r="3" />
+              </svg>
+            </span>
+            <h1 class="brand-title">YouTube KTV</h1>
+            <span class="page-badge" id="page-badge" data-kind="web">網頁音訊</span>
+          </div>
+
+          <div class="power-group">
+            <span class="status-dot" id="status-dot" aria-hidden="true"></span>
+            <button
+              type="button"
+              id="power-btn"
+              class="power-btn"
+              aria-pressed="false"
+            >
+              啟用
+            </button>
+          </div>
+        </div>
+
+        <p class="track-title" id="track-title" title="">讀取分頁資訊…</p>
+      </header>
+
+      <div class="alert-banner" id="alert-banner" role="alert" hidden>
+        <svg class="alert-icon" aria-hidden="true" viewBox="0 0 20 20" width="16" height="16" fill="currentColor">
+          <path fill-rule="evenodd" d="M8.485 2.495c.673-1.167 2.357-1.167 3.03 0l6.28 10.875c.673 1.167-.17 2.625-1.516 2.625H3.72c-1.347 0-2.189-1.458-1.515-2.625L8.485 2.495zM10 6a.75.75 0 0 1 .75.75v3.5a.75.75 0 0 1-1.5 0v-3.5A.75.75 0 0 1 10 6zm0 9a1 1 0 1 0 0-2 1 1 0 0 0 0 2z" clip-rule="evenodd" />
+        </svg>
+        <span class="alert-message" id="alert-message"></span>
+      </div>
+
+      <main class="popup-main">
+        <!-- Card 1: Vocal Remover -->
+        <section class="mixer-card card-vocal" id="vocal-card" data-vocal-active="false">
+          <div class="card-header">
+            <h2 class="card-title">
+              <span class="accent-pip pip-vocal" aria-hidden="true"></span>
+              即時去人聲
+            </h2>
+            <div class="switch-inline">
+              <label for="vocal-toggle" class="switch-label">開啟去人聲</label>
+              <input
+                type="checkbox"
+                role="switch"
+                id="vocal-toggle"
+                class="toggle-switch toggle-vocal"
+              />
+            </div>
+          </div>
+
+          <div class="slider-group">
+            <div class="slider-header">
+              <label for="vocal-strength" class="control-label">去人聲強度</label>
+              <output id="vocal-strength-value" for="vocal-strength" class="value-readout">85%</output>
+            </div>
+            <input
+              type="range"
+              id="vocal-strength"
+              class="range-slider slider-vocal"
+              min="0"
+              max="100"
+              step="1"
+              value="85"
+              aria-valuetext="85%"
+            />
+          </div>
+        </section>
+
+        <!-- Card 2: Pitch Shift -->
+        <section class="mixer-card card-pitch" id="pitch-card" data-pitch-shifted="false">
+          <div class="card-header">
+            <h2 class="card-title">
+              <span class="accent-pip pip-pitch" aria-hidden="true"></span>
+              升降 Key
+            </h2>
+            <span class="card-subhint">±12 半音</span>
+          </div>
+
+          <div class="pitch-stepper">
+            <button
+              type="button"
+              id="pitch-down-btn"
+              class="stepper-btn"
+              aria-label="降 1 個半音 (-1)"
+            >
+              -1
+            </button>
+
+            <button
+              type="button"
+              id="pitch-readout"
+              class="pitch-readout"
+              title="點擊恢復原調"
+              aria-label="目前音高：原調，點擊恢復原調"
+            >
+              <span class="pitch-readout-value" id="pitch-readout-value">原調</span>
+              <span class="pitch-readout-hint">點擊恢復原調</span>
+            </button>
+
+            <button
+              type="button"
+              id="pitch-up-btn"
+              class="stepper-btn"
+              aria-label="升 1 個半音 (+1)"
+            >
+              +1
+            </button>
+          </div>
+
+          <div class="slider-group slider-pitch-group">
+            <label for="pitch-slider" class="visually-hidden">微調升降 Key（半音）</label>
+            <input
+              type="range"
+              id="pitch-slider"
+              class="range-slider slider-pitch"
+              min="-12"
+              max="12"
+              step="0.5"
+              value="0"
+              aria-valuetext="原調"
+            />
+            <div class="slider-ticks" aria-hidden="true">
+              <span>-12</span>
+              <span>0</span>
+              <span>+12</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- Song Memory Bar (visible when videoId is present) -->
+        <div class="memory-bar" id="memory-bar" data-saved="false" hidden>
+          <div class="memory-info">
+            <svg class="memory-icon" aria-hidden="true" viewBox="0 0 20 20" width="15" height="15" fill="currentColor">
+              <path d="M5 4a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v13.5a.5.5 0 0 1-.79.41L10 14.88l-4.21 3.03A.5.5 0 0 1 5 17.5V4z" />
+            </svg>
+            <span class="memory-text" id="memory-text">調整後將自動記憶此曲設定</span>
+          </div>
+          <button
+            type="button"
+            id="clear-memory-btn"
+            class="btn-ghost-sm"
+            disabled
+          >
+            清除記憶
+          </button>
+        </div>
+
+        <!-- Collapsible Advanced Controls & Shortcuts -->
+        <details class="advanced-details" id="advanced-details">
+          <summary class="advanced-summary">
+            <svg class="summary-chevron" aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M6 3.5L10.5 8 6 12.5" />
+            </svg>
+            <span>進階微調與快捷鍵</span>
+          </summary>
+
+          <div class="advanced-content">
+            <div class="slider-group">
+              <div class="slider-header">
+                <label for="bass-preserve" class="control-label">低頻／鼓點保留</label>
+                <output id="bass-preserve-value" for="bass-preserve" class="value-readout">85%</output>
+              </div>
+              <input
+                type="range"
+                id="bass-preserve"
+                class="range-slider slider-vocal"
+                min="0"
+                max="100"
+                step="1"
+                value="85"
+                aria-valuetext="85%"
+              />
+            </div>
+
+            <div class="slider-group">
+              <div class="slider-header">
+                <label for="bass-cutoff" class="control-label">低頻分頻點</label>
+                <output id="bass-cutoff-value" for="bass-cutoff" class="value-readout">180 Hz</output>
+              </div>
+              <input
+                type="range"
+                id="bass-cutoff"
+                class="range-slider slider-vocal"
+                min="80"
+                max="300"
+                step="10"
+                value="180"
+                aria-valuetext="180 Hz"
+              />
+            </div>
+
+            <div class="switch-row">
+              <div class="switch-text-group">
+                <label for="formant-toggle" class="control-label">共振峰保護</label>
+                <span id="formant-hint" class="control-hint">減少變調怪聲</span>
+              </div>
+              <input
+                type="checkbox"
+                role="switch"
+                id="formant-toggle"
+                class="toggle-switch toggle-pitch"
+                checked
+                aria-describedby="formant-hint"
+              />
+            </div>
+
+            <div class="slider-group">
+              <div class="slider-header">
+                <label for="output-gain" class="control-label">輸出音量補償</label>
+                <output id="output-gain-value" for="output-gain" class="value-readout">100%</output>
+              </div>
+              <input
+                type="range"
+                id="output-gain"
+                class="range-slider slider-neutral"
+                min="50"
+                max="150"
+                step="5"
+                value="100"
+                aria-valuetext="100%"
+              />
+            </div>
+
+            <div class="shortcuts-section">
+              <div class="shortcuts-header">
+                <span class="shortcuts-title">快捷鍵</span>
+                <button type="button" id="open-shortcuts-btn" class="btn-link">
+                  自訂快捷鍵
+                </button>
+              </div>
+              <ul class="shortcuts-list" id="shortcuts-list"></ul>
+            </div>
+          </div>
+        </details>
+      </main>
+
+      <footer class="popup-footer">
+        <button type="button" id="reset-btn" class="btn-reset">
+          <svg aria-hidden="true" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2.5 8a5.5 5.5 0 1 0 1.4-3.7L2.5 5.8" />
+            <path d="M2.5 2.5v3.3h3.3" />
+          </svg>
+          還原原曲
+        </button>
+        <span class="footer-hint">本地即時處理・不變速</span>
+      </footer>
+    </div>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>
