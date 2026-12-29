@@ -5,20 +5,89 @@ import {
   sanitizeSettings,
 } from '../shared/constants.js';
 import SignalsmithStretch from './vendor/SignalsmithStretch.mjs';
+import { createKtvReverbBuffer } from './dsp/ktv-reverb.js';
+import { KtvWebRtcManager } from './webrtc-manager.js';
 
 const VOCAL_WORKLET_PATH = 'offscreen/dsp/vocal-remover-worklet.js';
 const STRETCH_VENDOR_PATH = 'offscreen/vendor/SignalsmithStretch.mjs';
 const PITCH_EPSILON = 1e-4;
 const CROSSFADE_SEC = 0.025;
 const MASTER_GAIN_TAU_SEC = 0.015;
+const MIC_GAIN_TAU_SEC = 0.015;
 const DEFAULT_STRETCH_LATENCY_SEC = 0.08;
 const TONALITY_HZ = 8000;
+
+const DEFAULT_MIC_SETTINGS = Object.freeze({
+  micGain: 1.0,
+  reverbMix: 0.28,
+  monitorSelf: false,
+  micMuted: false,
+});
 
 // Set static module URL before instantiating SignalsmithStretch so MV3 CSP never sees a blob: URL
 SignalsmithStretch.moduleUrl = chrome.runtime.getURL(STRETCH_VENDOR_PATH);
 
 /** @type {Map<number, object>} */
 const pipelines = new Map();
+
+const broadcastState = {
+  active: false,
+  roomId: null,
+  tabId: null,
+  ownsAudioContext: false,
+  audioContext: null,
+  mixDest: null,
+  micStream: null,
+  micSource: null,
+  micGainNode: null,
+  reverbConvolver: null,
+  reverbWetGainNode: null,
+  monitorGainNode: null,
+  micTrackListeners: [],
+  micSettings: { ...DEFAULT_MIC_SETTINGS },
+};
+
+function clamp(value, min, max) {
+  return Math.min(max, Math.max(min, value));
+}
+
+function readFiniteNumber(raw, fallback) {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw;
+  }
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed)) {
+      return parsed;
+    }
+  }
+  return fallback;
+}
+
+function sanitizeMicSettings(input, base = DEFAULT_MIC_SETTINGS) {
+  const safeBase = base && typeof base === 'object' ? base : DEFAULT_MIC_SETTINGS;
+  const raw = input && typeof input === 'object' ? input : {};
+  return {
+    micGain: clamp(
+      readFiniteNumber(raw.micGain, readFiniteNumber(safeBase.micGain, DEFAULT_MIC_SETTINGS.micGain)),
+      0,
+      2
+    ),
+    reverbMix: clamp(
+      readFiniteNumber(raw.reverbMix, readFiniteNumber(safeBase.reverbMix, DEFAULT_MIC_SETTINGS.reverbMix)),
+      0,
+      0.8
+    ),
+    monitorSelf:
+      raw.monitorSelf === undefined
+        ? Boolean(safeBase.monitorSelf)
+        : Boolean(raw.monitorSelf),
+    micMuted:
+      raw.micMuted === undefined
+        ? Boolean(safeBase.micMuted)
+        : Boolean(raw.micMuted),
+  };
+}
 
 function getActiveTabIds() {
   return Array.from(pipelines.keys());
@@ -62,6 +131,333 @@ function rampGain(audioParam, targetValue, now, durationSec) {
   }
 }
 
+function smoothGain(audioParam, targetValue, now, tauSec, immediate = false) {
+  if (!audioParam) {
+    return;
+  }
+  try {
+    if (immediate) {
+      audioParam.cancelScheduledValues(now);
+      audioParam.setValueAtTime(targetValue, now);
+    } else {
+      audioParam.setTargetAtTime(targetValue, now, tauSec);
+    }
+  } catch {
+    try {
+      audioParam.value = targetValue;
+    } catch {
+      // Ignore if AudioContext is closing
+    }
+  }
+}
+
+function getRtcStatusPayload(overrideError = undefined) {
+  const base = webrtcManager.getStatus();
+  const micActive = Boolean(broadcastState.active && broadcastState.micStream);
+  return {
+    ...base,
+    error: overrideError !== undefined ? overrideError : base.error,
+    micActive,
+    micMuted: Boolean(broadcastState.micSettings.micMuted),
+    micLevel: 0,
+    micSettings: { ...broadcastState.micSettings },
+    hasTabAudio: Boolean(broadcastState.active && !broadcastState.ownsAudioContext),
+  };
+}
+
+const webrtcManager = new KtvWebRtcManager({
+  onSignalOut: async (signalOut) => {
+    await notifyBackground(MSG.RTC_SIGNAL_OUT, {
+      roomId: signalOut.roomId ?? null,
+      toUid: signalOut.toUid,
+      sessionId: signalOut.sessionId ?? null,
+      kind: signalOut.kind,
+      payload: signalOut.payload,
+    });
+  },
+  onStatusChange: async () => {
+    await notifyBackground(MSG.RTC_STATUS, getRtcStatusPayload());
+  },
+});
+
+function applyMicSettingsToGraph(settings, { immediate = false } = {}) {
+  if (!broadcastState.active || !broadcastState.audioContext) {
+    return;
+  }
+  const now = broadcastState.audioContext.currentTime;
+  const effectiveMicGain = settings.micMuted ? 0 : settings.micGain;
+  const effectiveReverbWet = settings.reverbMix;
+  const effectiveMonitorGain = settings.monitorSelf && !settings.micMuted ? 1.0 : 0;
+
+  smoothGain(
+    broadcastState.micGainNode?.gain,
+    effectiveMicGain,
+    now,
+    MIC_GAIN_TAU_SEC,
+    immediate
+  );
+  smoothGain(
+    broadcastState.reverbWetGainNode?.gain,
+    effectiveReverbWet,
+    now,
+    MIC_GAIN_TAU_SEC,
+    immediate
+  );
+  smoothGain(
+    broadcastState.monitorGainNode?.gain,
+    effectiveMonitorGain,
+    now,
+    MIC_GAIN_TAU_SEC,
+    immediate
+  );
+}
+
+async function stopBroadcastInternal({
+  stopWebRtc = true,
+  errorMessage = null,
+} = {}) {
+  const wasActive = broadcastState.active;
+
+  for (const { track, handler } of broadcastState.micTrackListeners) {
+    try {
+      track.removeEventListener('ended', handler);
+    } catch {
+      // Ignore
+    }
+  }
+  broadcastState.micTrackListeners.length = 0;
+
+  safeDisconnect(broadcastState.micSource);
+  safeDisconnect(broadcastState.micGainNode);
+  safeDisconnect(broadcastState.reverbConvolver);
+  safeDisconnect(broadcastState.reverbWetGainNode);
+  safeDisconnect(broadcastState.monitorGainNode);
+
+  if (broadcastState.micStream) {
+    for (const track of broadcastState.micStream.getTracks()) {
+      try {
+        track.stop();
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  const standaloneContext = broadcastState.ownsAudioContext
+    ? broadcastState.audioContext
+    : null;
+
+  broadcastState.active = false;
+  broadcastState.roomId = null;
+  broadcastState.tabId = null;
+  broadcastState.ownsAudioContext = false;
+  broadcastState.audioContext = null;
+  broadcastState.mixDest = null;
+  broadcastState.micStream = null;
+  broadcastState.micSource = null;
+  broadcastState.micGainNode = null;
+  broadcastState.reverbConvolver = null;
+  broadcastState.reverbWetGainNode = null;
+  broadcastState.monitorGainNode = null;
+
+  if (stopWebRtc && webrtcManager.getStatus().role === 'broadcaster') {
+    webrtcManager.stop();
+  }
+
+  if (standaloneContext && standaloneContext.state !== 'closed') {
+    try {
+      await standaloneContext.close();
+    } catch {
+      // Ignore
+    }
+  }
+
+  if (errorMessage) {
+    await notifyBackground(MSG.RTC_STATUS, getRtcStatusPayload(errorMessage));
+  } else if (wasActive && !stopWebRtc) {
+    await notifyBackground(MSG.RTC_STATUS, getRtcStatusPayload());
+  }
+}
+
+async function startBroadcast(message) {
+  // Cleanly release any previous broadcast or listener session first
+  await stopBroadcastInternal({ stopWebRtc: true });
+  if (webrtcManager.isActive()) {
+    webrtcManager.stop();
+  }
+
+  let micStream = null;
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: false,
+      },
+      video: false,
+    });
+  } catch (err) {
+    const errName = err && typeof err.name === 'string' ? err.name : '';
+    if (
+      errName === 'NotAllowedError' ||
+      errName === 'PermissionDeniedError' ||
+      errName === 'SecurityError'
+    ) {
+      return {
+        ok: false,
+        errorCode: 'MIC_PERMISSION_REQUIRED',
+        error: '請先完成麥克風授權後再上麥。',
+      };
+    }
+    if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+      return {
+        ok: false,
+        errorCode: 'MIC_NOT_FOUND',
+        error: '找不到可用的麥克風裝置，請確認麥克風已連接。',
+      };
+    }
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  let standaloneContext = null;
+  try {
+    const requestedTabId =
+      typeof message.tabId === 'number' && Number.isFinite(message.tabId)
+        ? message.tabId
+        : null;
+
+    let targetPipeline = null;
+    if (requestedTabId !== null) {
+      const candidate = pipelines.get(requestedTabId);
+      if (candidate && !candidate.disposed) {
+        targetPipeline = candidate;
+      }
+    } else if (pipelines.size === 1) {
+      const sole = Array.from(pipelines.values())[0];
+      if (sole && !sole.disposed) {
+        targetPipeline = sole;
+      }
+    }
+
+    let audioContext = null;
+    let mixDest = null;
+    let ownsAudioContext = false;
+    let attachedTabId = null;
+
+    if (targetPipeline && targetPipeline.audioContext && targetPipeline.mixDest) {
+      audioContext = targetPipeline.audioContext;
+      mixDest = targetPipeline.mixDest;
+      ownsAudioContext = false;
+      attachedTabId = targetPipeline.tabId;
+      if (audioContext.state === 'suspended') {
+        try {
+          await audioContext.resume();
+        } catch {
+          // Continue even if resume is deferred
+        }
+      }
+    } else {
+      standaloneContext = new AudioContext({ latencyHint: 'interactive' });
+      await standaloneContext.resume();
+      audioContext = standaloneContext;
+      mixDest = audioContext.createMediaStreamDestination();
+      ownsAudioContext = true;
+      attachedTabId = null;
+    }
+
+    const initialMicSettings = sanitizeMicSettings(message, DEFAULT_MIC_SETTINGS);
+
+    const micSource = audioContext.createMediaStreamSource(micStream);
+    const micGainNode = audioContext.createGain();
+    const reverbConvolver = audioContext.createConvolver();
+    reverbConvolver.buffer = createKtvReverbBuffer(audioContext);
+    const reverbWetGainNode = audioContext.createGain();
+    const monitorGainNode = audioContext.createGain();
+
+    // Dry vocal -> broadcast mix
+    micSource.connect(micGainNode);
+    micGainNode.connect(mixDest);
+
+    // Wet KTV reverb -> broadcast mix
+    micGainNode.connect(reverbConvolver);
+    reverbConvolver.connect(reverbWetGainNode);
+    reverbWetGainNode.connect(mixDest);
+
+    // Optional ear-monitor (default muted: monitorGain = 0)
+    micGainNode.connect(monitorGainNode);
+    reverbWetGainNode.connect(monitorGainNode);
+    monitorGainNode.connect(audioContext.destination);
+
+    broadcastState.active = true;
+    broadcastState.roomId = typeof message.roomId === 'string' ? message.roomId : null;
+    broadcastState.tabId = attachedTabId;
+    broadcastState.ownsAudioContext = ownsAudioContext;
+    broadcastState.audioContext = audioContext;
+    broadcastState.mixDest = mixDest;
+    broadcastState.micStream = micStream;
+    broadcastState.micSource = micSource;
+    broadcastState.micGainNode = micGainNode;
+    broadcastState.reverbConvolver = reverbConvolver;
+    broadcastState.reverbWetGainNode = reverbWetGainNode;
+    broadcastState.monitorGainNode = monitorGainNode;
+    broadcastState.micSettings = initialMicSettings;
+
+    applyMicSettingsToGraph(initialMicSettings, { immediate: true });
+
+    for (const track of micStream.getAudioTracks()) {
+      const handler = async () => {
+        try {
+          await stopBroadcastInternal({
+            stopWebRtc: true,
+            errorMessage: '麥克風輸入已中斷',
+          });
+        } catch {
+          // Ignore cleanup errors
+        }
+      };
+      track.addEventListener('ended', handler);
+      broadcastState.micTrackListeners.push({ track, handler });
+    }
+
+    await webrtcManager.startBroadcast({
+      roomId: message.roomId,
+      sessionId: message.sessionId,
+      stream: mixDest.stream,
+    });
+
+    const status = getRtcStatusPayload();
+    return {
+      ok: true,
+      rtcActive: webrtcManager.isActive(),
+      ...status,
+      status,
+    };
+  } catch (err) {
+    for (const track of micStream.getTracks()) {
+      try {
+        track.stop();
+      } catch {
+        // Ignore
+      }
+    }
+    if (standaloneContext && standaloneContext.state !== 'closed') {
+      try {
+        await standaloneContext.close();
+      } catch {
+        // Ignore
+      }
+    }
+    await stopBroadcastInternal({ stopWebRtc: true });
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 async function disposePipeline(
   tabId,
   { notifyType = null, reason = 'stopped', errorMessage = null } = {}
@@ -73,6 +469,11 @@ async function disposePipeline(
 
   pipeline.disposed = true;
   pipelines.delete(tabId);
+
+  // Detach active broadcast mic if it was sharing this tab's AudioContext
+  if (broadcastState.active && broadcastState.tabId === tabId) {
+    await stopBroadcastInternal({ stopWebRtc: true });
+  }
 
   // Detach listeners before stopping tracks to avoid re-entrant notifications
   for (const { track, handler } of pipeline.trackListeners) {
@@ -117,6 +518,8 @@ async function disposePipeline(
   safeDisconnect(pipeline.stretchNode);
   safeDisconnect(pipeline.wetGain);
   safeDisconnect(pipeline.masterGain);
+  safeDisconnect(pipeline.broadcastMixGain);
+  safeDisconnect(pipeline.mixDest);
 
   if (pipeline.stream) {
     for (const track of pipeline.stream.getTracks()) {
@@ -295,6 +698,11 @@ async function startCapture(tabId, streamId, rawSettings) {
     const masterGain = audioContext.createGain();
     masterGain.gain.setValueAtTime(initialSettings.outputGain, now);
 
+    // Broadcast mix bus: processed backing track -> MediaStreamAudioDestinationNode
+    const broadcastMixGain = audioContext.createGain();
+    broadcastMixGain.gain.setValueAtTime(1.0, now);
+    const mixDest = audioContext.createMediaStreamDestination();
+
     // Delay-compensated dry/wet pitch routing
     sourceNode.connect(vocalNode);
     vocalNode.connect(dryDelay);
@@ -306,6 +714,8 @@ async function startCapture(tabId, streamId, rawSettings) {
     wetGain.connect(masterGain);
 
     masterGain.connect(audioContext.destination);
+    masterGain.connect(broadcastMixGain);
+    broadcastMixGain.connect(mixDest);
 
     const pipeline = {
       tabId,
@@ -318,6 +728,8 @@ async function startCapture(tabId, streamId, rawSettings) {
       dryGain,
       wetGain,
       masterGain,
+      broadcastMixGain,
+      mixDest,
       settings: initialSettings,
       trackListeners: [],
       vocalErrorHandler: null,
@@ -397,11 +809,19 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     try {
       switch (message.type) {
         case MSG.PING: {
-          sendResponse({ ok: true, activeTabIds: getActiveTabIds() });
+          sendResponse({
+            ok: true,
+            activeTabIds: getActiveTabIds(),
+            rtcActive: webrtcManager.isActive(),
+          });
           break;
         }
         case MSG.GET_ACTIVE_TABS: {
-          sendResponse({ ok: true, activeTabIds: getActiveTabIds() });
+          sendResponse({
+            ok: true,
+            activeTabIds: getActiveTabIds(),
+            rtcActive: webrtcManager.isActive(),
+          });
           break;
         }
         case MSG.START_CAPTURE: {
@@ -440,6 +860,112 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             tabId: message.tabId,
             stopped,
             activeTabIds: getActiveTabIds(),
+            rtcActive: webrtcManager.isActive(),
+          });
+          break;
+        }
+        case MSG.RTC_START_BROADCAST: {
+          const result = await startBroadcast(message);
+          sendResponse(result);
+          break;
+        }
+        case MSG.RTC_STOP_BROADCAST: {
+          if (
+            !message.roomId ||
+            !broadcastState.roomId ||
+            broadcastState.roomId === message.roomId
+          ) {
+            await stopBroadcastInternal({ stopWebRtc: true });
+          }
+          const status = getRtcStatusPayload();
+          sendResponse({
+            ok: true,
+            rtcActive: webrtcManager.isActive(),
+            ...status,
+            status,
+          });
+          break;
+        }
+        case MSG.RTC_UPDATE_MIC: {
+          const nextMicSettings = sanitizeMicSettings(
+            message,
+            broadcastState.micSettings
+          );
+          broadcastState.micSettings = nextMicSettings;
+          applyMicSettingsToGraph(nextMicSettings, { immediate: false });
+          const status = getRtcStatusPayload();
+          await notifyBackground(MSG.RTC_STATUS, status);
+          sendResponse({
+            ok: true,
+            micSettings: nextMicSettings,
+            rtcActive: webrtcManager.isActive(),
+            ...status,
+            status,
+          });
+          break;
+        }
+        case MSG.RTC_START_LISTENER: {
+          await stopBroadcastInternal({ stopWebRtc: false });
+          await webrtcManager.startListener({
+            roomId: message.roomId,
+            sessionId: message.sessionId,
+            singerUid: message.singerUid,
+            remoteVolume: message.remoteVolume,
+          });
+          const status = getRtcStatusPayload();
+          sendResponse({
+            ok: true,
+            rtcActive: webrtcManager.isActive(),
+            ...status,
+            status,
+          });
+          break;
+        }
+        case MSG.RTC_STOP_LISTENER: {
+          const current = webrtcManager.getStatus();
+          if (
+            current.role === 'listener' &&
+            (!message.roomId || !current.roomId || current.roomId === message.roomId)
+          ) {
+            webrtcManager.stop();
+          }
+          const status = getRtcStatusPayload();
+          sendResponse({
+            ok: true,
+            rtcActive: webrtcManager.isActive(),
+            ...status,
+            status,
+          });
+          break;
+        }
+        case MSG.RTC_SET_REMOTE_VOLUME: {
+          const volume = webrtcManager.setRemoteVolume(message.volume);
+          const status = getRtcStatusPayload();
+          sendResponse({
+            ok: true,
+            volume,
+            rtcActive: webrtcManager.isActive(),
+            ...status,
+            status,
+          });
+          break;
+        }
+        case MSG.RTC_SIGNAL_IN: {
+          const signal =
+            message.signal && typeof message.signal === 'object'
+              ? message.signal
+              : message;
+          const result = await webrtcManager.handleSignal(signal);
+          sendResponse({ ok: true, ...result });
+          break;
+        }
+        case MSG.GET_RTC_STATUS: {
+          const status = getRtcStatusPayload();
+          sendResponse({
+            ok: true,
+            rtcActive: webrtcManager.isActive(),
+            ...status,
+            status,
           });
           break;
         }

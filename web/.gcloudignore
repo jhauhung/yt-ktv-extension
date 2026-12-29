@@ -1,0 +1,9 @@
+.git/
+.env*
+node_modules/.cache/
+.cache/
+.vite/
+coverage/
+*.map
+*.log
+.DS_Store

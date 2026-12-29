@@ -191,15 +191,17 @@ async function broadcastStateChanged(statePayload) {
   if (!statePayload || normalizeTabId(statePayload.tabId) === null) {
     return;
   }
-  try {
-    await chrome.runtime.sendMessage({
-      target: TARGETS.POPUP,
-      type: MSG.STATE_CHANGED,
-      ...statePayload,
-      state: statePayload,
-    });
-  } catch {
-    // Expected when the popup is not currently open.
+  for (const target of [TARGETS.POPUP, TARGETS.SIDEPANEL]) {
+    try {
+      await chrome.runtime.sendMessage({
+        target,
+        type: MSG.STATE_CHANGED,
+        ...statePayload,
+        state: statePayload,
+      });
+    } catch {
+      // Expected when the popup or side panel is not currently open.
+    }
   }
 }
 
@@ -263,9 +265,9 @@ async function createOffscreenOnce() {
   try {
     await chrome.offscreen.createDocument({
       url: OFFSCREEN_PATH,
-      reasons: ['USER_MEDIA', 'AUDIO_PLAYBACK'],
+      reasons: ['USER_MEDIA', 'AUDIO_PLAYBACK', 'WEB_RTC'],
       justification:
-        'Capture and process tab audio for real-time vocal removal and pitch shifting.',
+        'Capture and process tab audio for real-time vocal removal, pitch shifting, microphone KTV reverb, and WebRTC room streaming.',
     });
   } catch (err) {
     const msg = String(err?.message ?? err ?? '');
@@ -322,6 +324,30 @@ async function getOffscreenActiveTabIds() {
   return [];
 }
 
+async function isOffscreenRtcActive(pingRes = null) {
+  if (typeof pingRes?.rtcActive === 'boolean') {
+    return pingRes.rtcActive;
+  }
+  if (!(await hasOffscreenDocument())) {
+    return false;
+  }
+  try {
+    const statusRes = await chrome.runtime.sendMessage({
+      target: TARGETS.OFFSCREEN,
+      type: MSG.GET_RTC_STATUS,
+    });
+    if (typeof statusRes?.rtcActive === 'boolean') {
+      return statusRes.rtcActive;
+    }
+    if (typeof statusRes?.role === 'string' && statusRes.role !== 'idle') {
+      return true;
+    }
+  } catch {
+    // Offscreen unreachable or does not report RTC status.
+  }
+  return false;
+}
+
 function hasBusyOrActiveSession(sessions) {
   return Object.values(sessions).some(
     (entry) =>
@@ -343,6 +369,7 @@ async function maybeCloseOffscreenDocument() {
   }
 
   let activeTabIds = null;
+  let rtcActive = false;
   try {
     const pingRes = await chrome.runtime.sendMessage({
       target: TARGETS.OFFSCREEN,
@@ -352,12 +379,14 @@ async function maybeCloseOffscreenDocument() {
     if (activeTabIds === null) {
       activeTabIds = await getOffscreenActiveTabIds();
     }
+    rtcActive = await isOffscreenRtcActive(pingRes);
   } catch {
     // If offscreen is unreachable, treat as having no active pipelines.
     activeTabIds = [];
+    rtcActive = false;
   }
 
-  if (activeTabIds.length > 0) {
+  if (activeTabIds.length > 0 || rtcActive) {
     return;
   }
 
@@ -393,7 +422,14 @@ async function resolveTargetTab(requestedTabId) {
       active: true,
       currentWindow: true,
     });
-    return activeTab ?? null;
+    if (activeTab) {
+      return activeTab;
+    }
+    const [lastFocusedTab] = await chrome.tabs.query({
+      active: true,
+      lastFocusedWindow: true,
+    });
+    return lastFocusedTab ?? null;
   } catch {
     return null;
   }
@@ -1135,10 +1171,329 @@ async function handleCaptureEndedOrError(message, isError) {
   return { ok: true };
 }
 
-async function routeBackgroundMessage(message) {
+// ---------------------------------------------------------------------------
+// Multiplayer KTV Room, Side Panel, YouTube Sync, Mic Setup & WebRTC Routing
+// ---------------------------------------------------------------------------
+
+const KTV_ROOM_CONTEXT_MENU_ID = 'open-ktv-room';
+const YOUTUBE_URL_PATTERNS = [
+  'https://www.youtube.com/*',
+  'https://m.youtube.com/*',
+  'https://music.youtube.com/*',
+];
+const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+
+function isYouTubePageKind(kind) {
+  return (
+    kind === 'youtube' ||
+    kind === 'youtube-music' ||
+    kind === 'youtube-shorts'
+  );
+}
+
+async function resolveYouTubeTab(requestedTabId) {
+  const explicitId = normalizeTabId(requestedTabId);
+  if (explicitId !== null) {
+    try {
+      return await chrome.tabs.get(explicitId);
+    } catch {
+      return null;
+    }
+  }
+
+  const activeTab = await resolveTargetTab(null);
+  if (activeTab && isYouTubePageKind(getPageKind(activeTab.url))) {
+    return activeTab;
+  }
+
+  try {
+    const ytTabsCurrent = await chrome.tabs.query({
+      url: YOUTUBE_URL_PATTERNS,
+      currentWindow: true,
+    });
+    if (ytTabsCurrent.length > 0) {
+      return ytTabsCurrent[0];
+    }
+    const ytTabsLast = await chrome.tabs.query({
+      url: YOUTUBE_URL_PATTERNS,
+      lastFocusedWindow: true,
+    });
+    if (ytTabsLast.length > 0) {
+      return ytTabsLast[0];
+    }
+  } catch {
+    // Ignore query errors and fall back to activeTab.
+  }
+
+  return activeTab;
+}
+
+async function relayToSidePanel(payload) {
+  try {
+    await chrome.runtime.sendMessage({
+      ...payload,
+      target: TARGETS.SIDEPANEL,
+    });
+  } catch {
+    // Expected when the side panel is not currently open.
+  }
+}
+
+async function handleOpenSidePanel(message, sender) {
+  if (typeof chrome.sidePanel?.open !== 'function') {
+    return { ok: false, error: '目前瀏覽器版本不支援側邊欄 API。' };
+  }
+
+  const explicitWindowId =
+    typeof message?.windowId === 'number'
+      ? message.windowId
+      : typeof sender?.tab?.windowId === 'number'
+        ? sender.tab.windowId
+        : null;
+
+  if (explicitWindowId !== null) {
+    await chrome.sidePanel.open({ windowId: explicitWindowId });
+    return { ok: true, windowId: explicitWindowId };
+  }
+
+  if (typeof chrome.windows?.getLastFocused === 'function') {
+    const win = await chrome.windows.getLastFocused();
+    if (typeof win?.id === 'number') {
+      await chrome.sidePanel.open({ windowId: win.id });
+      return { ok: true, windowId: win.id };
+    }
+  }
+
+  return { ok: false, error: '找不到作用中的瀏覽器視窗。' };
+}
+
+async function handleGetActiveTabInfo(message) {
+  const tab = await resolveTargetTab(message?.tabId);
+  if (!tab || normalizeTabId(tab.id) === null) {
+    return { ok: false, error: '找不到目前作用中的分頁。' };
+  }
+  const session = await reconcileTabSession(tab.id);
+  const payload = await buildTabStatePayload(tab, session);
+  const rtcActive = await isOffscreenRtcActive();
+  return {
+    ...payload,
+    url: tab.url ?? '',
+    windowId: tab.windowId ?? null,
+    rtcActive,
+  };
+}
+
+async function handleGetCaptureState(message) {
+  const activeTabIds = await getOffscreenActiveTabIds();
+  const rtcActive = await isOffscreenRtcActive();
+  const tab = await resolveTargetTab(message?.tabId);
+  if (!tab || normalizeTabId(tab.id) === null) {
+    return {
+      ok: true,
+      tabId: null,
+      active: false,
+      captureState: CAPTURE_STATES.IDLE,
+      activeTabIds,
+      rtcActive,
+    };
+  }
+  const session = await reconcileTabSession(tab.id);
+  const payload = await buildTabStatePayload(tab, session);
+  return {
+    ...payload,
+    activeTabIds,
+    rtcActive,
+  };
+}
+
+async function handleNavigateYouTubeVideo(message) {
+  const videoId =
+    typeof message?.videoId === 'string' ? message.videoId.trim() : '';
+  if (!VIDEO_ID_RE.test(videoId)) {
+    return { ok: false, error: '無效的 YouTube 影片代碼。' };
+  }
+
+  const targetUrl = `https://www.youtube.com/watch?v=${videoId}`;
+  const explicitId = normalizeTabId(message?.tabId);
+
+  if (explicitId !== null) {
+    try {
+      const updated = await chrome.tabs.update(explicitId, {
+        url: targetUrl,
+        active: true,
+      });
+      return { ok: true, tabId: updated?.id ?? explicitId, videoId, url: targetUrl };
+    } catch {
+      // Explicit tab closed; fall through to locate or create a YouTube tab.
+    }
+  }
+
+  const existingYtTab = await resolveYouTubeTab(null);
+  if (
+    existingYtTab &&
+    normalizeTabId(existingYtTab.id) !== null &&
+    isYouTubePageKind(getPageKind(existingYtTab.url))
+  ) {
+    const updated = await chrome.tabs.update(existingYtTab.id, {
+      url: targetUrl,
+      active: true,
+    });
+    return {
+      ok: true,
+      tabId: updated?.id ?? existingYtTab.id,
+      videoId,
+      url: targetUrl,
+    };
+  }
+
+  const created = await chrome.tabs.create({ url: targetUrl, active: true });
+  return { ok: true, tabId: created?.id ?? null, videoId, url: targetUrl };
+}
+
+async function handleSyncYouTubePlayback(message) {
+  const targetTab = await resolveYouTubeTab(message?.tabId);
+  if (!targetTab || normalizeTabId(targetTab.id) === null) {
+    return { ok: false, error: '找不到開啟中的 YouTube 分頁。' };
+  }
+
+  try {
+    const response = await chrome.tabs.sendMessage(targetTab.id, {
+      target: TARGETS.CONTENT,
+      type: MSG.SYNC_YT_PLAYBACK,
+      action: message?.action || 'getStatus',
+      positionSec: message?.positionSec,
+      muted: message?.muted,
+      status: message?.status,
+      driftThresholdSec: message?.driftThresholdSec,
+    });
+    if (!response) {
+      return { ok: false, error: 'YouTube 播放器尚未回應。', tabId: targetTab.id };
+    }
+    return { ...response, tabId: targetTab.id };
+  } catch {
+    return {
+      ok: false,
+      error: 'YouTube 播放器尚未就緒，請確認分頁已載入完成。',
+      tabId: targetTab.id,
+    };
+  }
+}
+
+async function handleYouTubePlayerEvent(message, sender) {
+  await relayToSidePanel({
+    type: MSG.YT_PLAYER_EVENT,
+    tabId: sender?.tab?.id ?? normalizeTabId(message?.tabId),
+    event: message?.event ?? null,
+    videoId: message?.videoId ?? null,
+    title: typeof message?.title === 'string' ? message.title : '',
+    status: message?.status ?? 'idle',
+    positionSec:
+      typeof message?.positionSec === 'number' && Number.isFinite(message.positionSec)
+        ? message.positionSec
+        : 0,
+    durationSec:
+      typeof message?.durationSec === 'number' && Number.isFinite(message.durationSec)
+        ? message.durationSec
+        : 0,
+  });
+  return { ok: true };
+}
+
+async function handleOpenMicSetup() {
+  const created = await chrome.tabs.create({
+    url: chrome.runtime.getURL('permissions/mic-setup.html'),
+    active: true,
+  });
+  return { ok: true, tabId: created?.id ?? null };
+}
+
+async function handleMicPermissionGranted() {
+  await relayToSidePanel({
+    type: MSG.MIC_PERMISSION_GRANTED,
+    granted: true,
+  });
+  return { ok: true };
+}
+
+async function forwardRtcToOffscreen(message, { requireOffscreen = true, closeAfter = false } = {}) {
+  if (!requireOffscreen && !(await hasOffscreenDocument())) {
+    return {
+      ok: true,
+      role: 'idle',
+      state: 'idle',
+      peerCount: 0,
+      micActive: false,
+      micLevel: 0,
+      rtcActive: false,
+    };
+  }
+
+  if (requireOffscreen) {
+    await ensureOffscreenDocument();
+  }
+
+  let response;
+  try {
+    response = await chrome.runtime.sendMessage({
+      ...message,
+      target: TARGETS.OFFSCREEN,
+    });
+  } catch (err) {
+    if (closeAfter) {
+      await maybeCloseOffscreenDocument();
+      return { ok: true, role: 'idle', state: 'idle', rtcActive: false };
+    }
+    return {
+      ok: false,
+      error: formatCaptureError(err),
+    };
+  }
+
+  if (closeAfter) {
+    await maybeCloseOffscreenDocument();
+  }
+
+  return response ?? { ok: false, error: '音訊引擎未回應 WebRTC 請求。' };
+}
+
+async function handleRtcSignalOut(message) {
+  await relayToSidePanel({
+    type: MSG.RTC_SIGNAL_OUT,
+    toUid: message?.toUid,
+    sessionId: message?.sessionId,
+    kind: message?.kind,
+    payload: message?.payload,
+  });
+  return { ok: true };
+}
+
+async function handleRtcStatus(message) {
+  await relayToSidePanel({
+    type: MSG.RTC_STATUS,
+    role: message?.role ?? 'idle',
+    state: message?.state ?? 'idle',
+    roomId: message?.roomId ?? null,
+    sessionId: message?.sessionId ?? null,
+    peerCount: typeof message?.peerCount === 'number' ? message.peerCount : 0,
+    singerUid: message?.singerUid ?? null,
+    micActive: Boolean(message?.micActive),
+    micLevel: typeof message?.micLevel === 'number' ? message.micLevel : 0,
+    error: message?.error ?? null,
+  });
+
+  if (message?.role === 'idle') {
+    await maybeCloseOffscreenDocument();
+  }
+
+  return { ok: true };
+}
+
+async function routeBackgroundMessage(message, sender) {
   switch (message.type) {
     case MSG.GET_TAB_STATE:
       return handleGetTabState(message);
+    case MSG.GET_CAPTURE_STATE:
+      return handleGetCaptureState(message);
     case MSG.ENABLE_CAPTURE:
       return handleEnableCapture(message);
     case MSG.DISABLE_CAPTURE:
@@ -1153,6 +1508,38 @@ async function routeBackgroundMessage(message) {
       return handleCaptureEndedOrError(message, false);
     case MSG.CAPTURE_ERROR:
       return handleCaptureEndedOrError(message, true);
+    case MSG.OPEN_SIDEPANEL:
+      return handleOpenSidePanel(message, sender);
+    case MSG.GET_ACTIVE_TAB_INFO:
+      return handleGetActiveTabInfo(message);
+    case MSG.NAVIGATE_YT_VIDEO:
+      return handleNavigateYouTubeVideo(message);
+    case MSG.SYNC_YT_PLAYBACK:
+      return handleSyncYouTubePlayback(message);
+    case MSG.YT_PLAYER_EVENT:
+      return handleYouTubePlayerEvent(message, sender);
+    case MSG.OPEN_MIC_SETUP:
+      return handleOpenMicSetup();
+    case MSG.MIC_PERMISSION_GRANTED:
+      return handleMicPermissionGranted();
+    case MSG.GET_RTC_STATUS:
+      return forwardRtcToOffscreen(message, { requireOffscreen: false });
+    case MSG.RTC_START_BROADCAST:
+    case MSG.RTC_UPDATE_MIC:
+    case MSG.RTC_START_LISTENER:
+    case MSG.RTC_SET_REMOTE_VOLUME:
+    case MSG.RTC_SIGNAL_IN:
+      return forwardRtcToOffscreen(message, { requireOffscreen: true });
+    case MSG.RTC_STOP_BROADCAST:
+    case MSG.RTC_STOP_LISTENER:
+      return forwardRtcToOffscreen(message, {
+        requireOffscreen: false,
+        closeAfter: true,
+      });
+    case MSG.RTC_SIGNAL_OUT:
+      return handleRtcSignalOut(message);
+    case MSG.RTC_STATUS:
+      return handleRtcStatus(message);
     default:
       return { ok: false, error: `不支援的訊息類型：${String(message.type)}` };
   }
@@ -1377,17 +1764,62 @@ chrome.runtime.onInstalled.addListener(() => {
     } catch {
       // Ignore initialization errors if session storage is momentarily unavailable.
     }
+
+    try {
+      if (
+        typeof chrome.contextMenus?.removeAll === 'function' &&
+        typeof chrome.contextMenus?.create === 'function'
+      ) {
+        await chrome.contextMenus.removeAll();
+        chrome.contextMenus.create({
+          id: KTV_ROOM_CONTEXT_MENU_ID,
+          title: '開啟 YouTube KTV 多人包廂（側邊欄）',
+          contexts: ['page', 'action'],
+        });
+      }
+    } catch {
+      // Ignore context menu registration errors if unavailable in test environment.
+    }
   })();
 });
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+if (chrome.contextMenus?.onClicked) {
+  chrome.contextMenus.onClicked.addListener((info, tab) => {
+    if (info?.menuItemId !== KTV_ROOM_CONTEXT_MENU_ID) {
+      return;
+    }
+
+    (async () => {
+      try {
+        if (typeof chrome.sidePanel?.open !== 'function') {
+          return;
+        }
+        if (typeof tab?.windowId === 'number') {
+          // Call open() immediately before any await to preserve user gesture.
+          await chrome.sidePanel.open({ windowId: tab.windowId });
+          return;
+        }
+        if (typeof chrome.windows?.getLastFocused === 'function') {
+          const win = await chrome.windows.getLastFocused();
+          if (typeof win?.id === 'number') {
+            await chrome.sidePanel.open({ windowId: win.id });
+          }
+        }
+      } catch (err) {
+        console.error('[YouTube KTV] Context menu side panel open failed:', err);
+      }
+    })();
+  });
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.target !== TARGETS.BACKGROUND) {
     return;
   }
 
   (async () => {
     try {
-      const result = await routeBackgroundMessage(message);
+      const result = await routeBackgroundMessage(message, sender);
       sendResponse(result);
     } catch (err) {
       sendResponse({

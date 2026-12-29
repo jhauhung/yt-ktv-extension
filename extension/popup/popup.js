@@ -30,6 +30,7 @@ const el = {
   statusDot: document.getElementById('status-dot'),
   powerBtn: document.getElementById('power-btn'),
   trackTitle: document.getElementById('track-title'),
+  openRoomPanelBtn: document.getElementById('open-room-panel-btn'),
   alertBanner: document.getElementById('alert-banner'),
   alertMessage: document.getElementById('alert-message'),
 
@@ -85,6 +86,7 @@ let state = {
   error: '',
 };
 
+let currentWindowId = null;
 let pendingPatch = null;
 let throttleTimerId = null;
 let isSendingUpdate = false;
@@ -557,10 +559,45 @@ async function loadShortcuts() {
   }
 }
 
+async function handleOpenSidePanel() {
+  try {
+    if (typeof chrome.sidePanel?.open === 'function') {
+      if (typeof currentWindowId === 'number') {
+        await chrome.sidePanel.open({ windowId: currentWindowId });
+        window.close();
+        return;
+      }
+      const currentWindow = await chrome.windows.getCurrent();
+      if (typeof currentWindow?.id === 'number') {
+        await chrome.sidePanel.open({ windowId: currentWindow.id });
+        window.close();
+        return;
+      }
+    }
+    const res = await sendToBackground({
+      type: MSG.OPEN_SIDEPANEL,
+      windowId: currentWindowId,
+    });
+    if (res?.ok) {
+      window.close();
+    } else {
+      setAlert(res?.error || '無法開啟多人 K 歌房側邊欄。');
+    }
+  } catch (err) {
+    setAlert(err?.message || '無法開啟多人 K 歌房側邊欄。');
+  }
+}
+
 function bindEvents() {
   el.powerBtn.addEventListener('click', () => {
     void handlePowerToggle();
   });
+
+  if (el.openRoomPanelBtn) {
+    el.openRoomPanelBtn.addEventListener('click', () => {
+      void handleOpenSidePanel();
+    });
+  }
 
   el.vocalToggle.addEventListener('change', () => {
     queueSettingsUpdate(
@@ -684,6 +721,15 @@ async function init() {
       active: true,
       currentWindow: true,
     });
+
+    if (typeof activeTab?.windowId === 'number') {
+      currentWindowId = activeTab.windowId;
+    } else if (typeof chrome.windows?.getCurrent === 'function') {
+      const win = await chrome.windows.getCurrent();
+      if (typeof win?.id === 'number') {
+        currentWindowId = win.id;
+      }
+    }
 
     if (!activeTab || typeof activeTab.id !== 'number') {
       state.capturable = false;

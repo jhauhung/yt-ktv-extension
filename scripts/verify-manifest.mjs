@@ -66,7 +66,14 @@ if (!fs.existsSync(manifestPath)) {
     if (!Array.isArray(manifest.permissions) || manifest.permissions.length === 0) {
       fail('manifest.permissions must be a non-empty array');
     }
-    for (const perm of ['tabCapture', 'offscreen', 'storage', 'tabs']) {
+    for (const perm of [
+      'tabCapture',
+      'offscreen',
+      'storage',
+      'tabs',
+      'sidePanel',
+      'contextMenus',
+    ]) {
       if (!manifest.permissions?.includes(perm)) {
         fail(`Missing required permission: ${perm}`);
       }
@@ -78,7 +85,7 @@ if (!fs.existsSync(manifestPath)) {
     }
 
     // Check referenced files
-    const referencedFiles = [];
+    const referencedFiles = ['permissions/mic-setup.html', 'permissions/mic-setup.js'];
     if (manifest.background?.service_worker) {
       referencedFiles.push(manifest.background.service_worker);
     } else {
@@ -88,6 +95,28 @@ if (!fs.existsSync(manifestPath)) {
       referencedFiles.push(manifest.action.default_popup);
     } else {
       fail('Missing action.default_popup');
+    }
+    if (manifest.side_panel?.default_path) {
+      referencedFiles.push(manifest.side_panel.default_path);
+    } else {
+      fail('Missing side_panel.default_path');
+    }
+
+    if (!Array.isArray(manifest.content_scripts) || manifest.content_scripts.length === 0) {
+      fail('Missing or empty content_scripts in manifest.json');
+    } else {
+      for (const [idx, entry] of manifest.content_scripts.entries()) {
+        if (!Array.isArray(entry?.matches) || entry.matches.length === 0) {
+          fail(`content_scripts[${idx}] must declare non-empty matches`);
+        }
+        if (!Array.isArray(entry?.js) || entry.js.length === 0) {
+          fail(`content_scripts[${idx}] must declare non-empty js array`);
+        } else {
+          for (const jsRel of entry.js) {
+            referencedFiles.push(jsRel);
+          }
+        }
+      }
     }
 
     for (const relPath of referencedFiles) {

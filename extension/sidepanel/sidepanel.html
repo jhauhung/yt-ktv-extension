@@ -1,0 +1,521 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>YouTube KTV — 多人 K 歌包廂</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <div class="sp-shell" id="sp-shell" data-view="lobby">
+      <!-- Top Bar -->
+      <header class="sp-header">
+        <div class="brand-group">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+              <line x1="12" x2="12" y1="19" y2="22" />
+            </svg>
+          </span>
+          <div class="brand-text">
+            <h1 class="brand-title">YouTube KTV 包廂</h1>
+          </div>
+        </div>
+
+        <div class="user-bar" id="user-bar">
+          <button type="button" id="header-signin-btn" class="btn-outline-sm">
+            Google 登入
+          </button>
+          <div class="user-chip" id="user-chip" hidden>
+            <span class="avatar-circle avatar-sm" id="user-avatar" aria-hidden="true"></span>
+            <span class="user-name" id="user-display-name"></span>
+            <button type="button" id="header-signout-btn" class="btn-ghost-xs" aria-label="登出帳號">
+              登出
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <!-- Global Error & Notice Banners -->
+      <div class="banner banner-error" id="error-banner" role="alert" hidden>
+        <svg class="banner-icon" aria-hidden="true" viewBox="0 0 20 20" width="16" height="16" fill="currentColor">
+          <path fill-rule="evenodd" d="M8.485 2.495c.673-1.167 2.357-1.167 3.03 0l6.28 10.875c.673 1.167-.17 2.625-1.516 2.625H3.72c-1.347 0-2.189-1.458-1.515-2.625L8.485 2.495zM10 6a.75.75 0 0 1 .75.75v3.5a.75.75 0 0 1-1.5 0v-3.5A.75.75 0 0 1 10 6zm0 9a1 1 0 1 0 0-2 1 1 0 0 0 0 2z" clip-rule="evenodd" />
+        </svg>
+        <span class="banner-text" id="error-message"></span>
+        <button type="button" id="dismiss-error-btn" class="banner-close" aria-label="關閉錯誤訊息">×</button>
+      </div>
+
+      <div class="banner banner-notice" id="notice-banner" role="status" aria-live="polite" hidden>
+        <span class="banner-text" id="notice-message"></span>
+      </div>
+
+      <!-- ================================================================
+           LOBBY VIEW (Not in a room)
+           ================================================================ -->
+      <main class="sp-main" id="lobby-view">
+        <div class="banner banner-info" id="config-notice-banner" role="status" hidden>
+          <span class="banner-text">
+            多人 K 歌包廂服務尚未完成連線設定。請先完成設定後重新開啟側邊欄，單人去人聲與升降 Key 仍可於擴充功能彈窗正常使用。
+          </span>
+        </div>
+
+        <section class="card hero-card">
+          <p class="hero-lead">
+            和朋友一起同步看 YouTube、輪流上麥獻唱、即時去人聲與升降 Key，沒裝擴充功能的朋友也能用網頁加入同歡！
+          </p>
+        </section>
+
+        <!-- Card 1: Create Room -->
+        <section class="card" aria-labelledby="create-room-heading">
+          <div class="card-header">
+            <h2 class="card-title" id="create-room-heading">
+              <span class="accent-pip pip-vocal" aria-hidden="true"></span>
+              建立 K 歌包廂
+            </h2>
+            <span class="card-badge">自動產生 6 碼 ID</span>
+          </div>
+
+          <form id="create-room-form" class="stack-sm" novalidate>
+            <div class="field-group">
+              <label for="room-name-input" class="field-label">包廂名稱</label>
+              <input
+                type="text"
+                id="room-name-input"
+                class="text-input"
+                maxlength="60"
+                placeholder="例如：週五微醺 K 歌房"
+                autocomplete="off"
+              />
+            </div>
+
+            <div class="current-tab-preview" id="lobby-current-song-box" hidden>
+              <div class="switch-row">
+                <div class="switch-text-group">
+                  <label for="include-current-song" class="control-label">帶入目前 YouTube 歌曲</label>
+                  <span class="control-hint truncate" id="lobby-current-song-title"></span>
+                </div>
+                <input
+                  type="checkbox"
+                  role="switch"
+                  id="include-current-song"
+                  class="toggle-switch toggle-vocal"
+                  checked
+                />
+              </div>
+            </div>
+
+            <button type="submit" id="create-room-btn" class="btn-primary btn-block">
+              建立包廂並開始歡唱
+            </button>
+            <p class="form-footnote" id="lobby-auth-hint">
+              點擊建立或加入時，將引導使用 Google 帳號登入。
+            </p>
+          </form>
+        </section>
+
+        <!-- Card 2: Join Room -->
+        <section class="card" aria-labelledby="join-room-heading">
+          <div class="card-header">
+            <h2 class="card-title" id="join-room-heading">
+              <span class="accent-pip pip-pitch" aria-hidden="true"></span>
+              輸入房間 ID 加入
+            </h2>
+          </div>
+
+          <form id="join-room-form" class="join-row" novalidate>
+            <label for="join-room-id-input" class="visually-hidden">6 碼房間 ID</label>
+            <input
+              type="text"
+              id="join-room-id-input"
+              class="text-input room-code-input"
+              maxlength="6"
+              placeholder="輸入 6 碼 ID"
+              autocomplete="off"
+              spellcheck="false"
+              inputmode="text"
+            />
+            <button type="submit" id="join-room-btn" class="btn-secondary">
+              加入包廂
+            </button>
+          </form>
+        </section>
+      </main>
+
+      <!-- ================================================================
+           ACTIVE ROOM VIEW
+           ================================================================ -->
+      <main class="sp-main" id="room-view" hidden>
+        <!-- Room Header Card -->
+        <section class="card room-header-card" aria-label="包廂資訊">
+          <div class="room-title-row">
+            <div class="room-title-block">
+              <h2 class="room-name" id="room-name-heading">K 歌包廂</h2>
+              <span class="member-count-pill" id="room-member-count">1 人在線</span>
+            </div>
+            <button type="button" id="leave-room-btn" class="btn-danger-ghost">
+              離開房間
+            </button>
+          </div>
+
+          <div class="room-id-strip">
+            <div class="room-id-badge-wrap">
+              <span class="room-id-label">房間 ID</span>
+              <strong class="room-id-code" id="room-id-code">------</strong>
+            </div>
+            <div class="room-id-actions">
+              <button type="button" id="copy-id-btn" class="btn-outline-sm">
+                複製 ID
+              </button>
+              <button type="button" id="copy-invite-btn" class="btn-outline-sm">
+                複製邀請連結
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Now Playing & KTV Control Card -->
+        <section class="card now-playing-card" aria-labelledby="now-playing-heading">
+          <div class="card-header">
+            <h3 class="card-title" id="now-playing-heading">
+              <span class="accent-pip pip-vocal" aria-hidden="true"></span>
+              正在播放與音效
+            </h3>
+            <span class="sync-badge" id="sync-status-badge" data-sync="idle">待機中</span>
+          </div>
+
+          <div class="song-banner">
+            <div class="song-thumb-wrap" aria-hidden="true">
+              <img id="now-playing-thumb" class="song-thumb" alt="" hidden />
+              <div id="now-playing-thumb-fallback" class="song-thumb-fallback">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M9 18V5l12-2v13" />
+                  <circle cx="6" cy="18" r="3" />
+                  <circle cx="18" cy="16" r="3" />
+                </svg>
+              </div>
+            </div>
+            <div class="song-meta">
+              <p class="song-title" id="now-playing-title">尚未選擇歌曲</p>
+              <p class="song-sub" id="now-playing-requester">從下方點歌單新增歌曲即可開始</p>
+            </div>
+          </div>
+
+          <!-- Host / Active Singer Controls -->
+          <div class="controller-controls" id="controller-controls">
+            <div class="transport-row">
+              <button type="button" id="play-pause-btn" class="btn-primary-sm">
+                播放
+              </button>
+              <button type="button" id="next-song-btn" class="btn-outline-sm">
+                下一首
+              </button>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="switch-row">
+              <label for="room-vocal-toggle" class="control-label">即時去人聲</label>
+              <input
+                type="checkbox"
+                role="switch"
+                id="room-vocal-toggle"
+                class="toggle-switch toggle-vocal"
+              />
+            </div>
+
+            <div class="slider-group">
+              <div class="slider-header">
+                <label for="room-vocal-strength" class="control-label">去人聲強度</label>
+                <output id="room-vocal-strength-value" for="room-vocal-strength" class="value-readout">85%</output>
+              </div>
+              <input
+                type="range"
+                id="room-vocal-strength"
+                class="range-slider slider-vocal"
+                min="0"
+                max="100"
+                step="1"
+                value="85"
+                aria-valuetext="85%"
+              />
+            </div>
+
+            <div class="pitch-compact">
+              <div class="slider-header">
+                <span class="control-label">升降 Key</span>
+                <span class="card-subhint">±12 半音</span>
+              </div>
+              <div class="pitch-stepper">
+                <button type="button" id="room-pitch-down" class="stepper-btn" aria-label="降 1 個半音 (-1)">
+                  -1
+                </button>
+                <button type="button" id="room-pitch-reset" class="pitch-readout" title="點擊恢復原調">
+                  <span class="pitch-readout-value" id="room-pitch-readout">原調</span>
+                </button>
+                <button type="button" id="room-pitch-up" class="stepper-btn" aria-label="升 1 個半音 (+1)">
+                  +1
+                </button>
+              </div>
+              <label for="room-pitch-slider" class="visually-hidden">微調升降 Key（半音）</label>
+              <input
+                type="range"
+                id="room-pitch-slider"
+                class="range-slider slider-pitch"
+                min="-12"
+                max="12"
+                step="0.5"
+                value="0"
+                aria-valuetext="原調"
+              />
+            </div>
+          </div>
+
+          <!-- Listener Read-only Status & Remote Volume -->
+          <div class="listener-controls" id="listener-controls" hidden>
+            <div class="ktv-pills-row">
+              <span class="status-pill" id="listener-vocal-pill">去人聲：關閉</span>
+              <span class="status-pill" id="listener-pitch-pill">音調：原調</span>
+            </div>
+
+            <div class="slider-group" id="remote-volume-group">
+              <div class="slider-header">
+                <label for="remote-volume-slider" class="control-label">主唱串流音量</label>
+                <output id="remote-volume-value" for="remote-volume-slider" class="value-readout">90%</output>
+              </div>
+              <input
+                type="range"
+                id="remote-volume-slider"
+                class="range-slider slider-pitch"
+                min="0"
+                max="100"
+                step="1"
+                value="90"
+                aria-valuetext="90%"
+              />
+              <p class="control-hint" id="listener-audio-hint">收聽主唱即時歌聲時，本地影片將自動靜音同步。</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- Mic Stage Card (輪流上麥獻唱) -->
+        <section class="card stage-card" id="mic-stage-card" data-stage-state="open" aria-labelledby="stage-heading">
+          <div class="card-header">
+            <h3 class="card-title" id="stage-heading">
+              <span class="accent-pip pip-live" aria-hidden="true"></span>
+              輪流上麥舞台
+            </h3>
+            <span class="live-pill" id="stage-live-pill" hidden>LIVE</span>
+          </div>
+
+          <div class="stage-status-box">
+            <p class="stage-singer-text" id="stage-singer-text">目前舞台空閒，快來搶麥！</p>
+            <p class="stage-sub-text" id="stage-sub-text"></p>
+          </div>
+
+          <div class="mic-queue-strip" id="mic-queue-strip" hidden>
+            <span class="mic-queue-label">排麥順序：</span>
+            <div class="mic-queue-chips" id="mic-queue-chips"></div>
+          </div>
+
+          <div class="stage-actions">
+            <button type="button" id="toggle-mic-queue-btn" class="btn-outline-sm">
+              加入排麥
+            </button>
+            <button type="button" id="claim-stage-btn" class="btn-primary-sm">
+              立即上麥開唱
+            </button>
+            <button type="button" id="step-down-btn" class="btn-danger-sm" hidden>
+              下麥
+            </button>
+          </div>
+
+          <!-- Singer Mixer Deck (only shown when current user is singing) -->
+          <div class="singer-mixer" id="singer-mixer-deck" hidden>
+            <div class="divider"></div>
+
+            <div class="mic-perm-banner" id="mic-perm-banner" hidden>
+              <p class="mic-perm-text">需要授權麥克風才能將歌聲即時送給包廂內的朋友。</p>
+              <button type="button" id="open-mic-setup-btn" class="btn-primary-sm">
+                前往授權麥克風
+              </button>
+            </div>
+
+            <div class="singer-top-row">
+              <span class="listener-count-badge" id="broadcast-peer-count">目前聽眾：0 人</span>
+              <button type="button" id="mic-mute-btn" class="btn-outline-sm" aria-pressed="false">
+                麥克風開啟中
+              </button>
+            </div>
+
+            <div class="slider-group">
+              <div class="slider-header">
+                <label for="mic-gain-slider" class="control-label">麥克風音量</label>
+                <output id="mic-gain-value" for="mic-gain-slider" class="value-readout">100%</output>
+              </div>
+              <input
+                type="range"
+                id="mic-gain-slider"
+                class="range-slider slider-vocal"
+                min="0"
+                max="200"
+                step="5"
+                value="100"
+                aria-valuetext="100%"
+              />
+            </div>
+
+            <div class="slider-group">
+              <div class="slider-header">
+                <label for="mic-reverb-slider" class="control-label">KTV 殘響</label>
+                <output id="mic-reverb-value" for="mic-reverb-slider" class="value-readout">25%</output>
+              </div>
+              <input
+                type="range"
+                id="mic-reverb-slider"
+                class="range-slider slider-pitch"
+                min="0"
+                max="80"
+                step="1"
+                value="25"
+                aria-valuetext="25%"
+              />
+            </div>
+
+            <div class="switch-row">
+              <div class="switch-text-group">
+                <label for="mic-monitor-toggle" class="control-label">耳返監聽</label>
+                <span id="mic-monitor-hint" class="control-hint">建議配戴耳機再開啟，避免回音</span>
+              </div>
+              <input
+                type="checkbox"
+                role="switch"
+                id="mic-monitor-toggle"
+                class="toggle-switch toggle-pitch"
+                aria-describedby="mic-monitor-hint"
+              />
+            </div>
+          </div>
+        </section>
+
+        <!-- Tabs: Queue / Members / Reactions -->
+        <section class="card tabs-card" aria-label="包廂互動功能">
+          <div class="tabs-bar" role="tablist" aria-label="包廂分頁">
+            <button
+              type="button"
+              role="tab"
+              id="tab-queue"
+              class="tab-btn"
+              aria-selected="true"
+              aria-controls="panel-queue"
+              tabindex="0"
+            >
+              點歌單 <span class="tab-count" id="tab-queue-count">0</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="tab-members"
+              class="tab-btn"
+              aria-selected="false"
+              aria-controls="panel-members"
+              tabindex="-1"
+            >
+              成員 <span class="tab-count" id="tab-members-count">0</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="tab-reactions"
+              class="tab-btn"
+              aria-selected="false"
+              aria-controls="panel-reactions"
+              tabindex="-1"
+            >
+              互動彈幕
+            </button>
+          </div>
+
+          <!-- Tab Panel 1: Queue -->
+          <div
+            role="tabpanel"
+            id="panel-queue"
+            class="tab-panel"
+            aria-labelledby="tab-queue"
+          >
+            <button type="button" id="add-current-tab-btn" class="btn-secondary btn-block">
+              ＋ 加入目前 YouTube 歌曲
+            </button>
+
+            <form id="add-song-form" class="inline-form" novalidate>
+              <label for="song-url-input" class="visually-hidden">貼上 YouTube 連結點歌</label>
+              <input
+                type="text"
+                id="song-url-input"
+                class="text-input"
+                placeholder="貼上 YouTube 連結或影片 ID…"
+                autocomplete="off"
+              />
+              <button type="submit" id="add-song-submit-btn" class="btn-primary-sm">
+                點歌
+              </button>
+            </form>
+
+            <ul class="item-list" id="queue-list" aria-label="排隊歌曲列表"></ul>
+            <p class="empty-state" id="queue-empty">點歌單還是空的，貼上 YouTube 連結或點上方按鈕馬上點歌！</p>
+          </div>
+
+          <!-- Tab Panel 2: Members -->
+          <div
+            role="tabpanel"
+            id="panel-members"
+            class="tab-panel"
+            aria-labelledby="tab-members"
+            hidden
+          >
+            <ul class="item-list" id="members-list" aria-label="包廂成員列表"></ul>
+            <p class="empty-state" id="members-empty" hidden>尚無成員資料。</p>
+          </div>
+
+          <!-- Tab Panel 3: Reactions -->
+          <div
+            role="tabpanel"
+            id="panel-reactions"
+            class="tab-panel"
+            aria-labelledby="tab-reactions"
+            hidden
+          >
+            <div class="emoji-bar" role="group" aria-label="快速互動表情">
+              <button type="button" class="emoji-btn" data-emoji="👏" aria-label="送出掌聲">👏</button>
+              <button type="button" class="emoji-btn" data-emoji="🔥" aria-label="送出超火">🔥</button>
+              <button type="button" class="emoji-btn" data-emoji="❤️" aria-label="送出愛心">❤️</button>
+              <button type="button" class="emoji-btn" data-emoji="🎤" aria-label="送出麥克風加油">🎤</button>
+              <button type="button" class="emoji-btn" data-emoji="🎉" aria-label="送出慶祝">🎉</button>
+            </div>
+
+            <form id="reaction-form" class="inline-form" novalidate>
+              <label for="reaction-text-input" class="visually-hidden">輸入短留言</label>
+              <input
+                type="text"
+                id="reaction-text-input"
+                class="text-input"
+                maxlength="120"
+                placeholder="輸入短留言為歌手加油…"
+                autocomplete="off"
+              />
+              <button type="submit" id="reaction-submit-btn" class="btn-primary-sm">
+                送出
+              </button>
+            </form>
+
+            <ul class="reactions-feed" id="reactions-list" aria-label="即時互動紀錄"></ul>
+            <p class="empty-state" id="reactions-empty">點上方表情或留言，為正在演唱的朋友歡呼吧！</p>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="sidepanel.bundle.js"></script>
+  </body>
+</html>

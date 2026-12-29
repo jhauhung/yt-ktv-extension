@@ -1,0 +1,413 @@
+{
+  "entities": {
+    "Room": {
+      "title": "KTV Room",
+      "description": "Multiplayer YouTube KTV room state, mic queue, playback sync, and vocal/pitch DSP settings.",
+      "type": "object",
+      "properties": {
+        "roomId": {
+          "type": "string",
+          "description": "6-character uppercase room code matching the document ID (immutable).",
+          "pattern": "^[A-Z2-9]{6}$",
+          "minLength": 6,
+          "maxLength": 6
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name of the KTV room.",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "hostUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the room host (immutable).",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "hostName": {
+          "type": "string",
+          "description": "Display name of the room host.",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "memberIds": {
+          "type": "array",
+          "description": "Unique list of Firebase Auth UIDs currently in the room (1..20).",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "maxItems": 20
+        },
+        "activeSingerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the current active singer, or empty string when stage is open.",
+          "maxLength": 128
+        },
+        "activeSingerName": {
+          "type": "string",
+          "description": "Display name of the current active singer, or empty string when stage is open.",
+          "maxLength": 60
+        },
+        "activeSingerSource": {
+          "type": "string",
+          "description": "Client source of the current active singer.",
+          "enum": ["none", "extension", "web"]
+        },
+        "micQueue": {
+          "type": "array",
+          "description": "Unique ordered list of member UIDs waiting for the mic (0..20).",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 20
+        },
+        "currentSong": {
+          "type": "object",
+          "description": "Currently active song metadata.",
+          "properties": {
+            "videoId": {
+              "type": "string",
+              "maxLength": 16
+            },
+            "title": {
+              "type": "string",
+              "maxLength": 140
+            },
+            "requestedByUid": {
+              "type": "string",
+              "maxLength": 128
+            },
+            "requestedByName": {
+              "type": "string",
+              "maxLength": 60
+            },
+            "queueItemId": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          "required": [
+            "videoId",
+            "title",
+            "requestedByUid",
+            "requestedByName",
+            "queueItemId"
+          ]
+        },
+        "playback": {
+          "type": "object",
+          "description": "Synchronized YouTube playback state.",
+          "properties": {
+            "status": {
+              "type": "string",
+              "enum": ["idle", "playing", "paused"]
+            },
+            "positionSec": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 86400
+            },
+            "updatedAtMs": {
+              "type": "number",
+              "minimum": 0
+            },
+            "updatedByUid": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          "required": ["status", "positionSec", "updatedAtMs", "updatedByUid"]
+        },
+        "ktvSettings": {
+          "type": "object",
+          "description": "Real-time vocal removal, bass preservation, pitch shift, and gain settings.",
+          "properties": {
+            "vocalRemovalEnabled": {
+              "type": "boolean"
+            },
+            "vocalStrength": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "bassPreserve": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "bassCutoffHz": {
+              "type": "number",
+              "minimum": 80,
+              "maximum": 300
+            },
+            "pitchSemitones": {
+              "type": "number",
+              "minimum": -12,
+              "maximum": 12
+            },
+            "formantCompensation": {
+              "type": "boolean"
+            },
+            "outputGain": {
+              "type": "number",
+              "minimum": 0.5,
+              "maximum": 1.5
+            }
+          },
+          "required": [
+            "vocalRemovalEnabled",
+            "vocalStrength",
+            "bassPreserve",
+            "bassCutoffHz",
+            "pitchSemitones",
+            "formantCompensation",
+            "outputGain"
+          ]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Firestore Timestamp when the room was created (immutable)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Firestore Timestamp of the latest room update."
+        }
+      },
+      "required": [
+        "roomId",
+        "name",
+        "hostUid",
+        "hostName",
+        "memberIds",
+        "activeSingerUid",
+        "activeSingerName",
+        "activeSingerSource",
+        "micQueue",
+        "currentSong",
+        "playback",
+        "ktvSettings",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RoomMember": {
+      "title": "Room Member",
+      "description": "PII-free presence record for a member inside a KTV room.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID matching the document ID (immutable).",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "clientType": {
+          "type": "string",
+          "enum": ["extension", "web"]
+        },
+        "joinedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Firestore Timestamp when the member joined (immutable)."
+        },
+        "lastSeenAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Firestore Timestamp of the member's last heartbeat."
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "photoURL",
+        "clientType",
+        "joinedAt",
+        "lastSeenAt"
+      ]
+    },
+    "QueueItem": {
+      "title": "Song Queue Item",
+      "description": "Queued YouTube song entry within a KTV room.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Document ID (immutable).",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "videoId": {
+          "type": "string",
+          "description": "11-character YouTube video ID (immutable).",
+          "pattern": "^[A-Za-z0-9_-]{11}$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "requestedByUid": {
+          "type": "string",
+          "description": "Requester UID (immutable).",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "requestedByName": {
+          "type": "string",
+          "description": "Requester display name (immutable).",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "pitchSemitones": {
+          "type": "number",
+          "minimum": -12,
+          "maximum": 12
+        },
+        "status": {
+          "type": "string",
+          "enum": ["queued", "playing", "played"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Firestore Timestamp when requested (immutable)."
+        }
+      },
+      "required": [
+        "id",
+        "videoId",
+        "title",
+        "requestedByUid",
+        "requestedByName",
+        "pitchSemitones",
+        "status",
+        "createdAt"
+      ]
+    },
+    "Reaction": {
+      "title": "Room Reaction",
+      "description": "Ephemeral emoji or danmaku cheer sent inside a KTV room.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "senderUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "senderName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "emoji": {
+          "type": "string",
+          "maxLength": 8
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "senderUid",
+        "senderName",
+        "emoji",
+        "text",
+        "createdAt"
+      ]
+    },
+    "RtcSignal": {
+      "title": "WebRTC Signal",
+      "description": "Peer-to-peer WebRTC signaling message (offer, answer, ICE candidate, or join-request) scoped to sender and recipient.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "fromUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "toUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["offer", "answer", "ice", "join-request"]
+        },
+        "payload": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "fromUid",
+        "toUid",
+        "sessionId",
+        "kind",
+        "payload",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/rooms/{roomId}": {
+      "schema": "Room",
+      "description": "Multiplayer KTV room documents keyed by 6-char room code."
+    },
+    "/rooms/{roomId}/members/{uid}": {
+      "schema": "RoomMember",
+      "description": "PII-free presence records for active room participants."
+    },
+    "/rooms/{roomId}/queue/{itemId}": {
+      "schema": "QueueItem",
+      "description": "Shared song request queue for a room."
+    },
+    "/rooms/{roomId}/reactions/{reactionId}": {
+      "schema": "Reaction",
+      "description": "Emoji and danmaku reactions posted by room members."
+    },
+    "/rooms/{roomId}/signals/{signalId}": {
+      "schema": "RtcSignal",
+      "description": "WebRTC signaling envelopes visible only to sender and recipient within the room."
+    }
+  }
+}

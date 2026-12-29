@@ -1,14 +1,16 @@
 {
   "manifest_version": 3,
   "minimum_chrome_version": "116",
-  "name": "YouTube KTV — 去人聲 & 升降 Key",
-  "version": "1.0.0",
-  "description": "即時去除 YouTube 與網頁音訊人聲，並支援 ±12 半音不變速升降 Key 與歌曲記憶。",
+  "name": "YouTube KTV — 去人聲、升降 Key & 多人包廂",
+  "version": "2.0.0",
+  "description": "即時去除 YouTube 與網頁音訊人聲、±12 半音不變速升降 Key 與歌曲記憶，並支援多人同步 K 歌包廂與輪流上麥獻唱。",
   "permissions": [
     "tabCapture",
     "offscreen",
     "storage",
-    "tabs"
+    "tabs",
+    "sidePanel",
+    "contextMenus"
   ],
   "content_security_policy": {
     "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
@@ -17,6 +19,22 @@
     "service_worker": "background/service-worker.js",
     "type": "module"
   },
+  "side_panel": {
+    "default_path": "sidepanel/sidepanel.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://m.youtube.com/*",
+        "https://music.youtube.com/*"
+      ],
+      "js": [
+        "content/youtube-sync.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
   "action": {
     "default_popup": "popup/popup.html",
     "default_title": "YouTube KTV — 去人聲 & 升降 Key",
