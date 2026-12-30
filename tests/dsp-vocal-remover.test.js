@@ -328,4 +328,107 @@ describe('VocalRemoverCore', () => {
       expect(Math.abs(outR[i])).toBeLessThanOrEqual(1.0);
     }
   });
+
+  it('achieves >= 25 dB centered vocal attenuation at default 85% strength while keeping hard-left accompaniment mono-compatible and in-phase', () => {
+    const totalSamples = 96000;
+    const inL = new Float32Array(totalSamples);
+    const inR = new Float32Array(totalSamples);
+
+    for (let i = 0; i < totalSamples; i++) {
+      const t = i / sampleRate;
+      const vocal = 0.3 * Math.sin(2 * Math.PI * 1000 * t);
+      const guitarL = 0.3 * Math.sin(2 * Math.PI * 440 * t);
+      inL[i] = vocal + guitarL;
+      inR[i] = vocal;
+    }
+
+    const core = new VocalRemoverCore(sampleRate);
+    core.setParams({
+      enabled: true,
+      strength: 0.85,
+      bassPreserve: 0.85,
+      bassCutoffHz: 160,
+    });
+
+    const { outL, outR } = runCoreInBlocks(core, inL, inR, 128);
+    const winLen = 32768;
+    const start = totalSamples - winLen;
+    const inLWin = inL.subarray(start, totalSamples);
+    const inRWin = inR.subarray(start, totalSamples);
+    const outLWin = outL.subarray(start, totalSamples);
+    const outRWin = outR.subarray(start, totalSamples);
+
+    // 1) Centered 1000 Hz vocal attenuated >= 25 dB at default 85% strength
+    const inVoc =
+      measureGoertzelEnergy(inLWin, sampleRate, 1000) +
+      measureGoertzelEnergy(inRWin, sampleRate, 1000);
+    const outVoc =
+      measureGoertzelEnergy(outLWin, sampleRate, 1000) +
+      measureGoertzelEnergy(outRWin, sampleRate, 1000);
+    const vocalCutDb = 10 * Math.log10(inVoc / outVoc);
+    expect(vocalCutDb).toBeGreaterThanOrEqual(25);
+
+    // 2) Mono sum (L + R) preserves 440 Hz guitar within 3 dB (zero anti-phase cancellation!)
+    const inMono = new Float32Array(winLen);
+    const outMono = new Float32Array(winLen);
+    for (let i = 0; i < winLen; i++) {
+      inMono[i] = 0.5 * (inLWin[i] + inRWin[i]);
+      outMono[i] = 0.5 * (outLWin[i] + outRWin[i]);
+    }
+    const monoDiffDb = Math.abs(
+      10 *
+        Math.log10(
+          measureGoertzelEnergy(outMono, sampleRate, 440) /
+            measureGoertzelEnergy(inMono, sampleRate, 440),
+        ),
+    );
+    expect(monoDiffDb).toBeLessThanOrEqual(3);
+
+    // 3) Hard-left guitar stays on Left channel without leaking inverted signal into Right
+    const outGuitarL = measureGoertzelEnergy(outLWin, sampleRate, 440);
+    const outGuitarR = measureGoertzelEnergy(outRWin, sampleRate, 440);
+    const stereoSeparationDb = 10 * Math.log10(outGuitarL / outGuitarR);
+    expect(stereoSeparationDb).toBeGreaterThanOrEqual(15);
+  });
+
+  it('preserves uncorrelated wide stereo instruments without hollowing them out', () => {
+    const totalSamples = 96000;
+    const inL = new Float32Array(totalSamples);
+    const inR = new Float32Array(totalSamples);
+
+    for (let i = 0; i < totalSamples; i++) {
+      const t = i / sampleRate;
+      inL[i] = 0.3 * Math.sin(2 * Math.PI * 520 * t);
+      inR[i] = 0.3 * Math.sin(2 * Math.PI * 660 * t);
+    }
+
+    const core = new VocalRemoverCore(sampleRate);
+    core.setParams({
+      enabled: true,
+      strength: 1.0,
+      bassPreserve: 0.85,
+      bassCutoffHz: 160,
+    });
+
+    const { outL, outR } = runCoreInBlocks(core, inL, inR, 128);
+    const winLen = 32768;
+    const start = totalSamples - winLen;
+
+    const diffLDb = Math.abs(
+      10 *
+        Math.log10(
+          measureGoertzelEnergy(outL.subarray(start), sampleRate, 520) /
+            measureGoertzelEnergy(inL.subarray(start), sampleRate, 520),
+        ),
+    );
+    const diffRDb = Math.abs(
+      10 *
+        Math.log10(
+          measureGoertzelEnergy(outR.subarray(start), sampleRate, 660) /
+            measureGoertzelEnergy(inR.subarray(start), sampleRate, 660),
+        ),
+    );
+    expect(diffLDb).toBeLessThanOrEqual(2);
+    expect(diffRDb).toBeLessThanOrEqual(2);
+  });
 });

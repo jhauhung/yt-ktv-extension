@@ -11,11 +11,13 @@ import { KtvWebRtcManager } from './webrtc-manager.js';
 const VOCAL_WORKLET_PATH = 'offscreen/dsp/vocal-remover-worklet.js';
 const STRETCH_VENDOR_PATH = 'offscreen/vendor/SignalsmithStretch.mjs';
 const PITCH_EPSILON = 1e-4;
-const CROSSFADE_SEC = 0.025;
+const CROSSFADE_SEC = 0.03;
 const MASTER_GAIN_TAU_SEC = 0.015;
 const MIC_GAIN_TAU_SEC = 0.015;
 const DEFAULT_STRETCH_LATENCY_SEC = 0.08;
-const TONALITY_HZ = 8000;
+const STRETCH_BLOCK_MS = 110;
+const STRETCH_INTERVAL_MS = 22;
+const TONALITY_HZ = 6500;
 
 const DEFAULT_MIC_SETTINGS = Object.freeze({
   micGain: 1.0,
@@ -512,11 +514,12 @@ async function disposePipeline(
   }
 
   safeDisconnect(pipeline.sourceNode);
-  safeDisconnect(pipeline.vocalNode);
   safeDisconnect(pipeline.dryDelay);
   safeDisconnect(pipeline.dryGain);
   safeDisconnect(pipeline.stretchNode);
   safeDisconnect(pipeline.wetGain);
+  safeDisconnect(pipeline.pitchMix);
+  safeDisconnect(pipeline.vocalNode);
   safeDisconnect(pipeline.masterGain);
   safeDisconnect(pipeline.broadcastMixGain);
   safeDisconnect(pipeline.mixDest);
@@ -636,7 +639,8 @@ async function startCapture(tabId, streamId, rawSettings) {
       video: false,
     });
 
-    audioContext = new AudioContext({ latencyHint: 'interactive' });
+    // Use 'playback' latencyHint to prevent Windows audio buffer underruns/crackles with dual STFT/WASM worklets
+    audioContext = new AudioContext({ latencyHint: 'playback' });
     await audioContext.resume();
 
     await audioContext.audioWorklet.addModule(
@@ -671,8 +675,11 @@ async function startCapture(tabId, streamId, rawSettings) {
       outputChannelCount: [2],
     });
 
+    // Explicit blockMs/intervalMs activates splitComputation (spreading FFT work across quanta)
+    // and upgrades overlap from 4x to 5x for cleaner polyphonic pitch shifting.
     await stretchNode.configure({
-      preset: 'default',
+      blockMs: STRETCH_BLOCK_MS,
+      intervalMs: STRETCH_INTERVAL_MS,
       splitComputation: true,
     });
     await stretchNode.start();
@@ -695,6 +702,9 @@ async function startCapture(tabId, streamId, rawSettings) {
     const wetGain = audioContext.createGain();
     wetGain.gain.setValueAtTime(pitchActive ? 1 : 0, now);
 
+    const pitchMix = audioContext.createGain();
+    pitchMix.gain.setValueAtTime(1.0, now);
+
     const masterGain = audioContext.createGain();
     masterGain.gain.setValueAtTime(initialSettings.outputGain, now);
 
@@ -703,15 +713,20 @@ async function startCapture(tabId, streamId, rawSettings) {
     broadcastMixGain.gain.setValueAtTime(1.0, now);
     const mixDest = audioContext.createMediaStreamDestination();
 
-    // Delay-compensated dry/wet pitch routing
-    sourceNode.connect(vocalNode);
-    vocalNode.connect(dryDelay);
+    // Pitch-before-vocal routing:
+    // Signalsmith Stretch receives intact stereo audio for clean stereo phase-locking,
+    // and vocal removal runs on the pitch-shifted output so bassCutoffHz stays anchored
+    // to heard frequencies without feeding anti-phase signals into the phase vocoder.
+    sourceNode.connect(dryDelay);
     dryDelay.connect(dryGain);
-    dryGain.connect(masterGain);
+    dryGain.connect(pitchMix);
 
-    vocalNode.connect(stretchNode);
+    sourceNode.connect(stretchNode);
     stretchNode.connect(wetGain);
-    wetGain.connect(masterGain);
+    wetGain.connect(pitchMix);
+
+    pitchMix.connect(vocalNode);
+    vocalNode.connect(masterGain);
 
     masterGain.connect(audioContext.destination);
     masterGain.connect(broadcastMixGain);
@@ -727,6 +742,7 @@ async function startCapture(tabId, streamId, rawSettings) {
       dryDelay,
       dryGain,
       wetGain,
+      pitchMix,
       masterGain,
       broadcastMixGain,
       mixDest,

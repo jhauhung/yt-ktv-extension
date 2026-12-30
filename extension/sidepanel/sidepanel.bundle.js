@@ -53,9 +53,9 @@ var DEFAULT_SETTINGS = Object.freeze({
   vocalRemovalEnabled: false,
   vocalStrength: 0.85,
   bassPreserve: 0.85,
-  bassCutoffHz: 180,
+  bassCutoffHz: 160,
   pitchSemitones: 0,
-  formantCompensation: true,
+  formantCompensation: false,
   outputGain: 1
 });
 function clamp(value, min, max) {

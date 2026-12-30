@@ -204,7 +204,7 @@
             <div class="slider-group">
               <div class="slider-header">
                 <label for="bass-cutoff" class="control-label">低頻分頻點</label>
-                <output id="bass-cutoff-value" for="bass-cutoff" class="value-readout">180 Hz</output>
+                <output id="bass-cutoff-value" for="bass-cutoff" class="value-readout">160 Hz</output>
               </div>
               <input
                 type="range"
@@ -213,22 +213,21 @@
                 min="80"
                 max="300"
                 step="10"
-                value="180"
-                aria-valuetext="180 Hz"
+                value="160"
+                aria-valuetext="160 Hz"
               />
             </div>
 
             <div class="switch-row">
               <div class="switch-text-group">
                 <label for="formant-toggle" class="control-label">共振峰保護</label>
-                <span id="formant-hint" class="control-hint">減少變調怪聲</span>
+                <span id="formant-hint" class="control-hint">留原唱變調時開啟，純伴奏建議關閉</span>
               </div>
               <input
                 type="checkbox"
                 role="switch"
                 id="formant-toggle"
                 class="toggle-switch toggle-pitch"
-                checked
                 aria-describedby="formant-hint"
               />
             </div>
