@@ -60,7 +60,7 @@
 
       <main class="popup-main">
         <!-- Card 1: Vocal Remover -->
-        <section class="mixer-card card-vocal" id="vocal-card" data-vocal-active="false">
+        <section class="mixer-card card-vocal" id="vocal-card" data-vocal-active="false" data-engine="dsp">
           <div class="card-header">
             <h2 class="card-title">
               <span class="accent-pip pip-vocal" aria-hidden="true"></span>
@@ -77,21 +77,112 @@
             </div>
           </div>
 
-          <div class="slider-group">
-            <div class="slider-header">
-              <label for="vocal-strength" class="control-label">去人聲強度</label>
-              <output id="vocal-strength-value" for="vocal-strength" class="value-readout">85%</output>
+          <div class="engine-segmented" id="engine-segmented" role="group" aria-label="去人聲引擎模式">
+            <button
+              type="button"
+              id="engine-dsp-btn"
+              class="engine-seg-btn"
+              data-engine="dsp"
+              aria-pressed="true"
+            >
+              極速 DSP
+            </button>
+            <button
+              type="button"
+              id="engine-ai-btn"
+              class="engine-seg-btn"
+              data-engine="ai"
+              aria-pressed="false"
+            >
+              ✨ AI 伴奏
+            </button>
+          </div>
+
+          <div class="vocal-dsp-panel" id="vocal-dsp-panel">
+            <div class="slider-group">
+              <div class="slider-header">
+                <label for="vocal-strength" class="control-label">去人聲強度</label>
+                <output id="vocal-strength-value" for="vocal-strength" class="value-readout">85%</output>
+              </div>
+              <input
+                type="range"
+                id="vocal-strength"
+                class="range-slider slider-vocal"
+                min="0"
+                max="100"
+                step="1"
+                value="85"
+                aria-valuetext="85%"
+              />
             </div>
-            <input
-              type="range"
-              id="vocal-strength"
-              class="range-slider slider-vocal"
-              min="0"
-              max="100"
-              step="1"
-              value="85"
-              aria-valuetext="85%"
-            />
+          </div>
+
+          <div class="vocal-ai-panel" id="vocal-ai-panel" hidden>
+            <div
+              class="ai-status-box"
+              id="ai-status-box"
+              data-ai-state="idle"
+              role="status"
+              aria-live="polite"
+            >
+              <div class="ai-status-row">
+                <span class="ai-status-dot" aria-hidden="true"></span>
+                <span class="ai-status-text" id="ai-status-text">AI 模型待命</span>
+                <button
+                  type="button"
+                  id="ai-status-action-btn"
+                  class="btn-ai-inline"
+                  hidden
+                >
+                  下載模型
+                </button>
+              </div>
+              <progress
+                id="ai-download-progress"
+                class="ai-progress"
+                max="100"
+                value="0"
+                aria-label="AI 模型下載進度"
+                hidden
+              ></progress>
+            </div>
+
+            <div class="slider-group">
+              <div class="slider-header">
+                <label for="ai-vocal-mix" class="control-label">原唱導唱音量</label>
+                <output id="ai-vocal-mix-value" for="ai-vocal-mix" class="value-readout">0%</output>
+              </div>
+              <input
+                type="range"
+                id="ai-vocal-mix"
+                class="range-slider slider-ai"
+                min="0"
+                max="100"
+                step="1"
+                value="0"
+                aria-valuetext="0%（純伴奏）"
+              />
+              <div class="ai-mix-presets" role="group" aria-label="原唱導唱快速預設">
+                <button
+                  type="button"
+                  id="ai-mix-preset-inst"
+                  class="preset-chip"
+                  data-vocal-mix="0"
+                  aria-pressed="true"
+                >
+                  純伴奏 (0%)
+                </button>
+                <button
+                  type="button"
+                  id="ai-mix-preset-guide"
+                  class="preset-chip"
+                  data-vocal-mix="0.25"
+                  aria-pressed="false"
+                >
+                  輕導唱 (25%)
+                </button>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -246,6 +337,42 @@
                 step="5"
                 value="100"
                 aria-valuetext="100%"
+              />
+            </div>
+
+            <div class="ai-model-section" id="ai-model-section">
+              <div class="ai-model-header">
+                <label for="ai-model-select" class="ai-section-title">AI 模型管理</label>
+                <span class="cache-badge" id="ai-cache-badge" data-cached="false">未下載</span>
+              </div>
+
+              <select id="ai-model-select" name="aiModelId" class="ai-model-select">
+                <option value="mdx-kara">輕量 KTV 版 (~30 MB，留和聲・最快)</option>
+                <option value="mdx-inst-hq3">高音質純伴奏 (~67 MB，極致乾淨)</option>
+                <option value="custom" id="ai-model-option-custom" hidden>自訂本機模型 (.onnx)</option>
+              </select>
+
+              <p class="ai-model-meta" id="ai-model-meta">專門去除主唱人聲並保留自然和聲，推論最快。</p>
+
+              <div class="ai-model-actions">
+                <button type="button" id="ai-download-btn" class="btn-ghost-sm btn-ai-action">
+                  下載模型
+                </button>
+                <button type="button" id="ai-import-btn" class="btn-ghost-sm btn-ai-action">
+                  匯入 .onnx
+                </button>
+                <button type="button" id="ai-delete-btn" class="btn-ghost-sm btn-ai-danger" disabled>
+                  清除快取
+                </button>
+              </div>
+
+              <input
+                type="file"
+                id="ai-import-input"
+                accept=".onnx"
+                class="visually-hidden"
+                tabindex="-1"
+                aria-hidden="true"
               />
             </div>
 

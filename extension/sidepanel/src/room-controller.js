@@ -1,6 +1,8 @@
 import {
+  AI_MODEL_IDS,
   DEFAULT_SETTINGS,
   MSG,
+  REMOVAL_ENGINES,
   TARGETS,
   sanitizeSettings,
 } from '../../shared/constants.js';
@@ -64,6 +66,30 @@ const DEFAULT_RTC_STATUS = Object.freeze({
   micActive: false,
   micLevel: 0,
   error: '',
+});
+
+const HF_PERMISSION_ORIGINS = Object.freeze([
+  'https://huggingface.co/*',
+  'https://*.hf.co/*',
+]);
+
+const DEFAULT_LOCAL_AUDIO_SETTINGS = Object.freeze({
+  removalEngine: DEFAULT_SETTINGS.removalEngine,
+  aiModelId: DEFAULT_SETTINGS.aiModelId,
+  aiVocalMix: DEFAULT_SETTINGS.aiVocalMix,
+});
+
+const DEFAULT_AI_STATUS = Object.freeze({
+  webgpuAvailable: false,
+  backend: 'none',
+  state: 'idle',
+  activeModelId: DEFAULT_SETTINGS.aiModelId,
+  downloadProgress: null,
+  cachedModels: [],
+  rtf: null,
+  latencySec: null,
+  fallbackReason: null,
+  error: null,
 });
 
 const SIGNAL_KIND_ORDER = Object.freeze({
@@ -133,6 +159,9 @@ function extractVideoIdInput(rawInput) {
   return parseYouTubeVideoId(trimmed);
 }
 
+// Strictly serialize ONLY the 7 Firestore-schema-allowed ktvSettings keys
+// (firestore.rules enforces hasOnly on rooms/{roomId}.ktvSettings).
+// AI fields (removalEngine, aiModelId, aiVocalMix) are kept strictly local.
 function serializeKtvSettings(settings, base = DEFAULT_SETTINGS) {
   const clean = sanitizeSettings(settings, base);
   return {
@@ -143,6 +172,90 @@ function serializeKtvSettings(settings, base = DEFAULT_SETTINGS) {
     pitchSemitones: Number(clean.pitchSemitones),
     formantCompensation: Boolean(clean.formantCompensation),
     outputGain: Number(clean.outputGain),
+  };
+}
+
+function extractLocalAudioSettings(raw, base = DEFAULT_LOCAL_AUDIO_SETTINGS) {
+  const clean = sanitizeSettings(raw, { ...DEFAULT_SETTINGS, ...base });
+  return {
+    removalEngine: clean.removalEngine,
+    aiModelId: clean.aiModelId,
+    aiVocalMix: clean.aiVocalMix,
+  };
+}
+
+function normalizeAiStatus(raw, prev = DEFAULT_AI_STATUS) {
+  const source =
+    raw && typeof raw.status === 'object' && raw.status !== null
+      ? raw.status
+      : raw && typeof raw === 'object'
+        ? raw
+        : {};
+  const has = (key) => Object.prototype.hasOwnProperty.call(source, key);
+
+  let downloadProgress = prev.downloadProgress ? { ...prev.downloadProgress } : null;
+  if (has('downloadProgress')) {
+    const dp = source.downloadProgress;
+    if (dp && typeof dp === 'object') {
+      downloadProgress = {
+        modelId:
+          typeof dp.modelId === 'string' && dp.modelId
+            ? dp.modelId
+            : typeof source.activeModelId === 'string'
+              ? source.activeModelId
+              : prev.activeModelId,
+        loaded:
+          typeof dp.loaded === 'number' && Number.isFinite(dp.loaded) ? dp.loaded : 0,
+        total: typeof dp.total === 'number' && Number.isFinite(dp.total) ? dp.total : 0,
+        percent:
+          typeof dp.percent === 'number' && Number.isFinite(dp.percent)
+            ? clamp(Math.round(dp.percent), 0, 100)
+            : null,
+      };
+    } else {
+      downloadProgress = null;
+    }
+  }
+
+  return {
+    webgpuAvailable:
+      typeof source.webgpuAvailable === 'boolean'
+        ? source.webgpuAvailable
+        : prev.webgpuAvailable,
+    backend: typeof source.backend === 'string' ? source.backend : prev.backend,
+    state: typeof source.state === 'string' ? source.state : prev.state,
+    activeModelId:
+      typeof source.activeModelId === 'string' && source.activeModelId
+        ? source.activeModelId
+        : prev.activeModelId,
+    downloadProgress,
+    cachedModels: Array.isArray(source.cachedModels)
+      ? source.cachedModels.map((item) =>
+          item && typeof item === 'object' ? { ...item } : item,
+        )
+      : Array.isArray(prev.cachedModels)
+        ? [...prev.cachedModels]
+        : [],
+    rtf: has('rtf')
+      ? typeof source.rtf === 'number' && Number.isFinite(source.rtf)
+        ? source.rtf
+        : null
+      : prev.rtf,
+    latencySec: has('latencySec')
+      ? typeof source.latencySec === 'number' && Number.isFinite(source.latencySec)
+        ? source.latencySec
+        : null
+      : prev.latencySec,
+    fallbackReason: has('fallbackReason')
+      ? typeof source.fallbackReason === 'string' && source.fallbackReason
+        ? source.fallbackReason
+        : null
+      : prev.fallbackReason,
+    error: has('error')
+      ? typeof source.error === 'string' && source.error
+        ? source.error
+        : null
+      : prev.error,
   };
 }
 
@@ -187,6 +300,8 @@ export class RoomController {
       activeTab: null,
       rtcStatus: { ...DEFAULT_RTC_STATUS },
       micSettings: { ...DEFAULT_MIC_SETTINGS },
+      localAudioSettings: { ...DEFAULT_LOCAL_AUDIO_SETTINGS },
+      aiStatus: { ...DEFAULT_AI_STATUS, cachedModels: [] },
       remoteVolume: 0.9,
       syncStatus: 'idle',
       pendingMicPermission: false,
@@ -211,6 +326,8 @@ export class RoomController {
     this._suppressPlayerReportUntil = 0;
     this._lastPlayerReportMs = 0;
     this._reconcileInFlight = false;
+    this._hasLocalAudioSelection = false;
+    this._aiDownloadInFlight = false;
 
     this._handleRuntimeMessage = this._handleRuntimeMessage.bind(this);
     this._handleTabChange = this._handleTabChange.bind(this);
@@ -221,6 +338,16 @@ export class RoomController {
       ...this._state,
       micSettings: { ...this._state.micSettings },
       rtcStatus: { ...this._state.rtcStatus },
+      localAudioSettings: { ...this._state.localAudioSettings },
+      aiStatus: {
+        ...this._state.aiStatus,
+        cachedModels: Array.isArray(this._state.aiStatus.cachedModels)
+          ? [...this._state.aiStatus.cachedModels]
+          : [],
+        downloadProgress: this._state.aiStatus.downloadProgress
+          ? { ...this._state.aiStatus.downloadProgress }
+          : null,
+      },
     };
   }
 
@@ -274,6 +401,7 @@ export class RoomController {
 
     await this.refreshActiveTab();
     await this._refreshRtcStatus();
+    await this.refreshAiStatus();
 
     this._unsubAuth = subscribeAuthState((firebaseUser) => {
       const prevUid = this._state.user?.uid ?? null;
@@ -349,6 +477,84 @@ export class RoomController {
     void this.refreshActiveTab();
   }
 
+  _buildLocalEngineSettings(roomKtvSettings, localOverride = null) {
+    const baseRoom = serializeKtvSettings(
+      roomKtvSettings || this._state.room?.ktvSettings || DEFAULT_SETTINGS,
+    );
+    const local = localOverride
+      ? extractLocalAudioSettings(localOverride, this._state.localAudioSettings)
+      : this._state.localAudioSettings;
+    return sanitizeSettings({
+      ...baseRoom,
+      removalEngine: local.removalEngine,
+      aiModelId: local.aiModelId,
+      aiVocalMix: local.aiVocalMix,
+    });
+  }
+
+  _syncLocalAudioSettingsFromPayload(payload) {
+    if (!payload || typeof payload !== 'object' || !payload.settings) {
+      return null;
+    }
+    const isAuthoritative =
+      Boolean(payload.active) ||
+      payload.captureState === 'starting' ||
+      Boolean(payload.hasSavedMemory);
+    if (!isAuthoritative && this._hasLocalAudioSelection) {
+      return null;
+    }
+    return extractLocalAudioSettings(payload.settings, this._state.localAudioSettings);
+  }
+
+  isModelCached(modelId) {
+    const list = this._state.aiStatus?.cachedModels;
+    if (!Array.isArray(list) || !modelId) {
+      return false;
+    }
+    return list.some((entry) =>
+      typeof entry === 'string' ? entry === modelId : entry?.id === modelId,
+    );
+  }
+
+  async _requestModelDownloadPermission() {
+    if (
+      typeof chrome === 'undefined' ||
+      !chrome.permissions ||
+      typeof chrome.permissions.request !== 'function'
+    ) {
+      return true;
+    }
+    try {
+      return Boolean(
+        await chrome.permissions.request({
+          origins: [...HF_PERMISSION_ORIGINS],
+        }),
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  async refreshAiStatus() {
+    const res = await this._sendToBackground(MSG.AI_GET_STATUS);
+    if (res && res.ok) {
+      this._onAiStatusChanged(res);
+    }
+    return this._state.aiStatus;
+  }
+
+  _onAiStatusChanged(message) {
+    const prevState = this._state.aiStatus?.state;
+    const nextAiStatus = normalizeAiStatus(message, this._state.aiStatus);
+    this._setState({ aiStatus: nextAiStatus });
+    if (prevState !== 'fallback' && nextAiStatus.state === 'fallback') {
+      this.showNotice(
+        nextAiStatus.fallbackReason || '算力不足，已自動切回極速 DSP 模式。',
+        6000,
+      );
+    }
+  }
+
   async refreshActiveTab() {
     const prevActive = Boolean(this._state.activeTab?.active);
     const res = await this._sendToBackground(MSG.GET_ACTIVE_TAB_INFO, {
@@ -364,9 +570,15 @@ export class RoomController {
         capturable: Boolean(res.capturable),
         active: Boolean(res.active),
       };
-      this._setState({ activeTab: tabInfo });
+      const syncedLocal = this._syncLocalAudioSettingsFromPayload(res);
+      const statePatch = { activeTab: tabInfo };
+      if (syncedLocal) {
+        statePatch.localAudioSettings = syncedLocal;
+      }
+      this._setState(statePatch);
 
       // If local capture just became active while inside a room, immediately push room KTV settings
+      // while preserving local AI engine settings.
       if (!prevActive && tabInfo.active && this._state.room?.ktvSettings) {
         const myUid = this._state.user?.uid;
         const isListeningToRemote = Boolean(
@@ -378,7 +590,7 @@ export class RoomController {
           const sanitized = serializeKtvSettings(this._state.room.ktvSettings);
           const applyRes = await this._sendToBackground(MSG.UPDATE_SETTINGS, {
             tabId: tabInfo.tabId,
-            settings: sanitized,
+            settings: this._buildLocalEngineSettings(sanitized),
           });
           if (applyRes?.ok) {
             this._lastAppliedKtvSettings = sanitized;
@@ -437,10 +649,11 @@ export class RoomController {
     const desiredSettings = serializeKtvSettings(
       this._state.room?.ktvSettings || DEFAULT_SETTINGS,
     );
+    const localEngineSettings = this._buildLocalEngineSettings(desiredSettings);
     const streamId = streamIdPromise ? await streamIdPromise : null;
     const payload = {
       tabId: tab.tabId,
-      settings: desiredSettings,
+      settings: localEngineSettings,
     };
     if (streamId) {
       payload.streamId = streamId;
@@ -496,7 +709,8 @@ export class RoomController {
     if (
       message.target &&
       message.target !== TARGETS.SIDEPANEL &&
-      message.type !== MSG.STATE_CHANGED
+      message.type !== MSG.STATE_CHANGED &&
+      message.type !== MSG.AI_STATUS_CHANGED
     ) {
       return;
     }
@@ -514,9 +728,25 @@ export class RoomController {
       case MSG.MIC_PERMISSION_GRANTED:
         void this._onMicPermissionGranted();
         break;
-      case MSG.STATE_CHANGED:
+      case MSG.AI_STATUS_CHANGED:
+        this._onAiStatusChanged(message);
+        break;
+      case MSG.STATE_CHANGED: {
+        const statePayload =
+          message.state && typeof message.state === 'object' ? message.state : message;
+        const activeTabId = this._state.activeTab?.tabId ?? null;
+        if (
+          statePayload.settings &&
+          (activeTabId === null || statePayload.tabId === activeTabId)
+        ) {
+          const syncedLocal = this._syncLocalAudioSettingsFromPayload(statePayload);
+          if (syncedLocal) {
+            this._setState({ localAudioSettings: syncedLocal });
+          }
+        }
         void this.refreshActiveTab();
         break;
+      }
       default:
         break;
     }
@@ -1240,14 +1470,15 @@ export class RoomController {
         this._lastAppliedPlaybackKey = '';
       }
 
-      // 3. Apply room KTV settings to local Offscreen DSP when not listening to remote singer
+      // 3. Apply room KTV settings to local Offscreen engine when not listening to remote singer,
+      // preserving local-only AI settings (removalEngine, aiModelId, aiVocalMix).
       if (!isListeningToRemote && nextRoom.ktvSettings) {
         const sanitized = serializeKtvSettings(nextRoom.ktvSettings);
         if (!ktvSettingsEqual(this._lastAppliedKtvSettings, sanitized)) {
           if (tab?.tabId && tab.active) {
             const applyRes = await this._sendToBackground(MSG.UPDATE_SETTINGS, {
               tabId: tab.tabId,
-              settings: sanitized,
+              settings: this._buildLocalEngineSettings(sanitized),
             });
             if (applyRes?.ok) {
               this._lastAppliedKtvSettings = sanitized;
@@ -1284,7 +1515,7 @@ export class RoomController {
     if (tab?.tabId && tab.capturable && !tab.active) {
       const enableRes = await this._sendToBackground(MSG.ENABLE_CAPTURE, {
         tabId: tab.tabId,
-        settings: serializeKtvSettings(room.ktvSettings || DEFAULT_SETTINGS),
+        settings: this._buildLocalEngineSettings(room.ktvSettings || DEFAULT_SETTINGS),
       });
       await this.refreshActiveTab();
       if (!enableRes?.ok) {
@@ -1293,7 +1524,7 @@ export class RoomController {
     } else if (tab?.tabId && tab.active && room.ktvSettings) {
       await this._sendToBackground(MSG.UPDATE_SETTINGS, {
         tabId: tab.tabId,
-        settings: serializeKtvSettings(room.ktvSettings),
+        settings: this._buildLocalEngineSettings(room.ktvSettings),
       });
     }
 
@@ -1421,6 +1652,7 @@ export class RoomController {
     }
 
     const nextSettings = serializeKtvSettings(patch, room.ktvSettings || DEFAULT_SETTINGS);
+    const localEngineSettings = this._buildLocalEngineSettings(nextSettings);
 
     // Synchronously try to grab streamId inside the user click gesture when capture is not yet active
     const streamIdPromise =
@@ -1428,7 +1660,7 @@ export class RoomController {
         ? this._tryAcquireStreamIdForTab(activeTab.tabId)
         : null;
 
-    // Immediately apply to local Offscreen engine for zero-latency feedback
+    // Immediately apply to local Offscreen engine for zero-latency feedback (preserving local AI settings)
     const targetTab = activeTab?.tabId ? activeTab : await this.refreshActiveTab();
     if (targetTab?.tabId && targetTab.capturable) {
       let captureRes;
@@ -1436,7 +1668,7 @@ export class RoomController {
         const streamId = streamIdPromise ? await streamIdPromise : null;
         const enablePayload = {
           tabId: targetTab.tabId,
-          settings: nextSettings,
+          settings: localEngineSettings,
         };
         if (streamId) {
           enablePayload.streamId = streamId;
@@ -1446,7 +1678,7 @@ export class RoomController {
       } else {
         captureRes = await this._sendToBackground(MSG.UPDATE_SETTINGS, {
           tabId: targetTab.tabId,
-          settings: nextSettings,
+          settings: localEngineSettings,
         });
       }
 
@@ -1471,6 +1703,265 @@ export class RoomController {
     } catch (error) {
       this.setError(handleFirestoreError(error, OperationType.UPDATE, roomPath));
     }
+  }
+
+  async setRemovalEngine(engine) {
+    const { room, roomId, user, activeTab } = this._state;
+    if (!room || !roomId || !user) return false;
+    if (!canControlRoom(room, user.uid)) {
+      this.setError('只有房主或目前主唱可以切換去人聲引擎。');
+      return false;
+    }
+
+    const nextEngine =
+      engine === REMOVAL_ENGINES.AI ? REMOVAL_ENGINES.AI : REMOVAL_ENGINES.DSP;
+    let targetModelId =
+      this._state.localAudioSettings.aiModelId ||
+      this._state.aiStatus.activeModelId ||
+      AI_MODEL_IDS.MDX_KARA;
+
+    if (
+      nextEngine === REMOVAL_ENGINES.AI &&
+      targetModelId === AI_MODEL_IDS.CUSTOM &&
+      !this.isModelCached(AI_MODEL_IDS.CUSTOM)
+    ) {
+      targetModelId = AI_MODEL_IDS.MDX_KARA;
+    }
+
+    const needsDownload =
+      nextEngine === REMOVAL_ENGINES.AI &&
+      targetModelId !== AI_MODEL_IDS.CUSTOM &&
+      !this.isModelCached(targetModelId);
+
+    // Kick off user-gesture-sensitive Chrome APIs synchronously before any await.
+    const permissionPromise = needsDownload
+      ? this._requestModelDownloadPermission()
+      : null;
+    const shouldAutoCapture =
+      nextEngine === REMOVAL_ENGINES.AI ||
+      Boolean(room.ktvSettings?.vocalRemovalEnabled);
+    const streamIdPromise =
+      shouldAutoCapture &&
+      activeTab?.tabId &&
+      activeTab.capturable &&
+      !activeTab.active
+        ? this._tryAcquireStreamIdForTab(activeTab.tabId)
+        : null;
+
+    if (permissionPromise) {
+      const granted = await permissionPromise;
+      if (!granted) {
+        this.setError(
+          '需要授權連線至 Hugging Face 才能下載 AI 伴奏模型（約 30 MB）；你也可以在擴充功能彈窗匯入本機 .onnx 模型。',
+        );
+        return false;
+      }
+    }
+
+    this.clearError();
+    const nextLocal = extractLocalAudioSettings(
+      { removalEngine: nextEngine, aiModelId: targetModelId },
+      this._state.localAudioSettings,
+    );
+    this._hasLocalAudioSelection = true;
+    this._setState({ localAudioSettings: nextLocal });
+
+    const currentRoomKtv = serializeKtvSettings(room.ktvSettings || DEFAULT_SETTINGS);
+    const nextRoomKtv =
+      nextEngine === REMOVAL_ENGINES.AI
+        ? serializeKtvSettings({ vocalRemovalEnabled: true }, currentRoomKtv)
+        : currentRoomKtv;
+    const localEngineSettings = this._buildLocalEngineSettings(nextRoomKtv, nextLocal);
+
+    // Consume streamIdPromise immediately (before any network model download) so the
+    // single-use tabCapture streamId never expires, DSP vocal removal starts right away,
+    // and offscreen.js knows the pipeline is waiting in AI mode to auto-load upon completion.
+    const targetTab = activeTab?.tabId ? activeTab : await this.refreshActiveTab();
+    if (targetTab?.tabId && targetTab.capturable) {
+      let captureRes;
+      if (!targetTab.active && shouldAutoCapture) {
+        const streamId = streamIdPromise ? await streamIdPromise : null;
+        const enablePayload = {
+          tabId: targetTab.tabId,
+          settings: localEngineSettings,
+        };
+        if (streamId) {
+          enablePayload.streamId = streamId;
+        }
+        captureRes = await this._sendToBackground(MSG.ENABLE_CAPTURE, enablePayload);
+        await this.refreshActiveTab();
+      } else {
+        captureRes = await this._sendToBackground(MSG.UPDATE_SETTINGS, {
+          tabId: targetTab.tabId,
+          settings: localEngineSettings,
+          autoStart: shouldAutoCapture,
+        });
+      }
+
+      if (captureRes && captureRes.ok) {
+        this._lastAppliedKtvSettings = nextRoomKtv;
+        this.clearError();
+      } else {
+        this.setError(this._formatLocalCaptureHint(captureRes?.error));
+      }
+    } else if (shouldAutoCapture) {
+      this.setError('找不到可處理音訊的 YouTube 分頁，請先切換至 YouTube 播放頁面。');
+    }
+
+    // Only sync the 7 Firestore-schema-allowed ktvSettings keys (AI settings stay strictly local).
+    if (
+      nextEngine === REMOVAL_ENGINES.AI &&
+      !currentRoomKtv.vocalRemovalEnabled
+    ) {
+      const db = getDbInstance();
+      if (db) {
+        const roomPath = `rooms/${roomId}`;
+        try {
+          await updateDoc(doc(db, 'rooms', roomId), {
+            ktvSettings: nextRoomKtv,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (error) {
+          this.setError(handleFirestoreError(error, OperationType.UPDATE, roomPath));
+        }
+      }
+    }
+
+    if (needsDownload && !this._aiDownloadInFlight) {
+      this._aiDownloadInFlight = true;
+      if (
+        this._state.aiStatus.state !== 'downloading' &&
+        this._state.aiStatus.state !== 'loading'
+      ) {
+        this._setState({
+          aiStatus: {
+            ...this._state.aiStatus,
+            state: 'downloading',
+            activeModelId: targetModelId,
+            error: null,
+            fallbackReason: null,
+          },
+        });
+      }
+      try {
+        const dlRes = await this._sendToBackground(MSG.AI_DOWNLOAD_MODEL, {
+          modelId: targetModelId,
+        });
+        if (!dlRes || !dlRes.ok) {
+          const errMsg = dlRes?.error || 'AI 模型下載失敗，已維持極速 DSP 模式。';
+          const revertedLocal = {
+            ...this._state.localAudioSettings,
+            removalEngine: REMOVAL_ENGINES.DSP,
+          };
+          this._setState({
+            localAudioSettings: revertedLocal,
+            aiStatus: {
+              ...this._state.aiStatus,
+              state: 'error',
+              error: errMsg,
+            },
+          });
+          this.setError(errMsg);
+
+          const latestTab = this._state.activeTab;
+          if (latestTab?.tabId && latestTab.capturable) {
+            const revertedEngineSettings = this._buildLocalEngineSettings(
+              this._state.room?.ktvSettings || nextRoomKtv,
+              revertedLocal,
+            );
+            await this._sendToBackground(MSG.UPDATE_SETTINGS, {
+              tabId: latestTab.tabId,
+              settings: revertedEngineSettings,
+              autoStart: false,
+            });
+          }
+          return false;
+        }
+        await this.refreshAiStatus();
+      } finally {
+        this._aiDownloadInFlight = false;
+      }
+    }
+
+    return true;
+  }
+
+  async setAiVocalMix(mix) {
+    const { room, roomId, user, activeTab } = this._state;
+    if (!room || !roomId || !user) return false;
+    if (!canControlRoom(room, user.uid)) {
+      this.setError('只有房主或目前主唱可以調整原唱導唱音量。');
+      return false;
+    }
+
+    const safeMix = clamp(Number(mix) || 0, 0, 1);
+    const nextLocal = extractLocalAudioSettings(
+      { aiVocalMix: safeMix },
+      this._state.localAudioSettings,
+    );
+    this._hasLocalAudioSelection = true;
+    this._setState({ localAudioSettings: nextLocal });
+
+    const streamIdPromise =
+      activeTab?.tabId && activeTab.capturable && !activeTab.active
+        ? this._tryAcquireStreamIdForTab(activeTab.tabId)
+        : null;
+
+    const currentRoomKtv = serializeKtvSettings(room.ktvSettings || DEFAULT_SETTINGS);
+    const nextRoomKtv = serializeKtvSettings(
+      { vocalRemovalEnabled: true },
+      currentRoomKtv,
+    );
+    const localEngineSettings = this._buildLocalEngineSettings(nextRoomKtv, nextLocal);
+
+    const targetTab = activeTab?.tabId ? activeTab : await this.refreshActiveTab();
+    if (targetTab?.tabId && targetTab.capturable) {
+      let captureRes;
+      if (!targetTab.active) {
+        const streamId = streamIdPromise ? await streamIdPromise : null;
+        const enablePayload = {
+          tabId: targetTab.tabId,
+          settings: localEngineSettings,
+        };
+        if (streamId) {
+          enablePayload.streamId = streamId;
+        }
+        captureRes = await this._sendToBackground(MSG.ENABLE_CAPTURE, enablePayload);
+        await this.refreshActiveTab();
+      } else {
+        captureRes = await this._sendToBackground(MSG.UPDATE_SETTINGS, {
+          tabId: targetTab.tabId,
+          settings: localEngineSettings,
+        });
+      }
+
+      if (captureRes && captureRes.ok) {
+        this._lastAppliedKtvSettings = nextRoomKtv;
+        this.clearError();
+      } else {
+        this.setError(this._formatLocalCaptureHint(captureRes?.error));
+      }
+    } else {
+      this.setError('找不到可處理音訊的 YouTube 分頁，請先切換至 YouTube 播放頁面。');
+    }
+
+    // Keep Firestore strictly conforming to the 7 allowed ktvSettings keys.
+    if (!currentRoomKtv.vocalRemovalEnabled) {
+      const db = getDbInstance();
+      if (db) {
+        const roomPath = `rooms/${roomId}`;
+        try {
+          await updateDoc(doc(db, 'rooms', roomId), {
+            ktvSettings: nextRoomKtv,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (error) {
+          this.setError(handleFirestoreError(error, OperationType.UPDATE, roomPath));
+        }
+      }
+    }
+
+    return true;
   }
 
   async updatePlayback(status, positionSec, { syncLocal = true } = {}) {

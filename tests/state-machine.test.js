@@ -238,5 +238,36 @@ describe('sanitizeSettings, isDefaultSettings, hasActiveEffect', () => {
 
     const gainOnly = sanitizeSettings({ outputGain: 1.2 });
     expect(isDefaultSettings(gainOnly)).toBe(false);
+
+    const aiModeSelected = sanitizeSettings({
+      removalEngine: 'ai',
+      aiModelId: 'mdx-inst-hq3',
+      aiVocalMix: 0.25,
+    });
+    expect(aiModeSelected.removalEngine).toBe('ai');
+    expect(aiModeSelected.aiModelId).toBe('mdx-inst-hq3');
+    expect(aiModeSelected.aiVocalMix).toBe(0.25);
+    expect(isDefaultSettings(aiModeSelected)).toBe(false);
+    expect(hasActiveEffect(aiModeSelected)).toBe(false);
+
+    const aiActive = sanitizeSettings({
+      vocalRemovalEnabled: true,
+      removalEngine: 'ai',
+      aiVocalMix: -0.5,
+    });
+    expect(Object.is(aiActive.aiVocalMix, 0)).toBe(true);
+    expect(hasActiveEffect(aiActive)).toBe(true);
+
+    const invalidAi = sanitizeSettings(
+      {
+        removalEngine: 'gpu-magic',
+        aiModelId: 'unknown',
+        aiVocalMix: 4.2,
+      },
+      aiModeSelected,
+    );
+    expect(invalidAi.removalEngine).toBe('ai');
+    expect(invalidAi.aiModelId).toBe('mdx-inst-hq3');
+    expect(invalidAi.aiVocalMix).toBe(1);
   });
 });

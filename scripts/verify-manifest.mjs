@@ -85,6 +85,45 @@ if (!fs.existsSync(manifestPath)) {
       fail("content_security_policy.extension_pages must include 'wasm-unsafe-eval'");
     }
 
+    for (const hostPerm of ['https://huggingface.co/*', 'https://*.hf.co/*']) {
+      if (!manifest.optional_host_permissions?.includes(hostPerm)) {
+        fail(`Missing required optional_host_permissions entry: ${hostPerm}`);
+      }
+    }
+
+    // Check vendored ONNX Runtime Web files (WebGPU + WASM MV3 bundle)
+    const ortVendorDir = path.join(extDir, 'offscreen', 'vendor', 'ort');
+    const requiredOrtFiles = [
+      'ort.webgpu.min.mjs',
+      'ort-wasm-simd-threaded.asyncify.mjs',
+      'ort-wasm-simd-threaded.asyncify.wasm',
+    ];
+    for (const ortFile of requiredOrtFiles) {
+      const fullOrtPath = path.join(ortVendorDir, ortFile);
+      if (!fs.existsSync(fullOrtPath)) {
+        fail(`Missing vendored ORT runtime file: extension/offscreen/vendor/ort/${ortFile} (run "npm run prepare:ort")`);
+        continue;
+      }
+      const stat = fs.statSync(fullOrtPath);
+      if (stat.size <= 0) {
+        fail(`Empty vendored ORT runtime file: extension/offscreen/vendor/ort/${ortFile}`);
+        continue;
+      }
+      if (ortFile.endsWith('.wasm')) {
+        const fd = fs.openSync(fullOrtPath, 'r');
+        try {
+          const header = Buffer.alloc(4);
+          fs.readSync(fd, header, 0, 4, 0);
+          const wasmSig = Buffer.from([0x00, 0x61, 0x73, 0x6d]);
+          if (!header.equals(wasmSig)) {
+            fail(`Invalid WASM magic header in extension/offscreen/vendor/ort/${ortFile}`);
+          }
+        } finally {
+          fs.closeSync(fd);
+        }
+      }
+    }
+
     // Check referenced files
     const referencedFiles = ['permissions/mic-setup.html', 'permissions/mic-setup.js'];
     if (manifest.background?.service_worker) {

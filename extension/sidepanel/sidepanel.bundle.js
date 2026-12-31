@@ -41,7 +41,13 @@ var MSG = Object.freeze({
   RTC_SIGNAL_IN: "RTC_SIGNAL_IN",
   RTC_SIGNAL_OUT: "RTC_SIGNAL_OUT",
   RTC_STATUS: "RTC_STATUS",
-  GET_RTC_STATUS: "GET_RTC_STATUS"
+  GET_RTC_STATUS: "GET_RTC_STATUS",
+  // AI Vocal Separation (ONNX Runtime Web / MDX-Net)
+  AI_GET_STATUS: "AI_GET_STATUS",
+  AI_DOWNLOAD_MODEL: "AI_DOWNLOAD_MODEL",
+  AI_DELETE_MODEL: "AI_DELETE_MODEL",
+  AI_IMPORT_MODEL: "AI_IMPORT_MODEL",
+  AI_STATUS_CHANGED: "AI_STATUS_CHANGED"
 });
 var CAPTURE_STATES = Object.freeze({
   IDLE: "idle",
@@ -49,6 +55,17 @@ var CAPTURE_STATES = Object.freeze({
   ACTIVE: "active",
   STOPPING: "stopping"
 });
+var REMOVAL_ENGINES = Object.freeze({
+  DSP: "dsp",
+  AI: "ai"
+});
+var AI_MODEL_IDS = Object.freeze({
+  MDX_KARA: "mdx-kara",
+  MDX_INST_HQ3: "mdx-inst-hq3",
+  CUSTOM: "custom"
+});
+var VALID_REMOVAL_ENGINES = Object.freeze(Object.values(REMOVAL_ENGINES));
+var VALID_AI_MODEL_IDS = Object.freeze(Object.values(AI_MODEL_IDS));
 var DEFAULT_SETTINGS = Object.freeze({
   vocalRemovalEnabled: false,
   vocalStrength: 0.85,
@@ -56,7 +73,10 @@ var DEFAULT_SETTINGS = Object.freeze({
   bassCutoffHz: 160,
   pitchSemitones: 0,
   formantCompensation: false,
-  outputGain: 1
+  outputGain: 1,
+  removalEngine: REMOVAL_ENGINES.DSP,
+  aiModelId: AI_MODEL_IDS.MDX_KARA,
+  aiVocalMix: 0
 });
 function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
@@ -76,10 +96,17 @@ function readNumber(raw, fallback) {
 function readBoolean(raw, fallback) {
   return raw === void 0 ? Boolean(fallback) : Boolean(raw);
 }
+function readEnum(raw, validValues, fallback) {
+  return typeof raw === "string" && validValues.includes(raw) ? raw : fallback;
+}
 function normalizePitch(value) {
   const clamped = clamp(value, -12, 12);
   const rounded = Math.round(clamped * 2) / 2;
   return rounded === 0 ? 0 : rounded;
+}
+function normalizeUnit(value) {
+  const clamped = clamp(value, 0, 1);
+  return clamped === 0 ? 0 : clamped;
 }
 function sanitizeSettings(input, base = DEFAULT_SETTINGS) {
   const safeBase = base && typeof base === "object" ? {
@@ -113,6 +140,19 @@ function sanitizeSettings(input, base = DEFAULT_SETTINGS) {
       readNumber(base.outputGain, DEFAULT_SETTINGS.outputGain),
       0.5,
       1.5
+    ),
+    removalEngine: readEnum(
+      base.removalEngine,
+      VALID_REMOVAL_ENGINES,
+      DEFAULT_SETTINGS.removalEngine
+    ),
+    aiModelId: readEnum(
+      base.aiModelId,
+      VALID_AI_MODEL_IDS,
+      DEFAULT_SETTINGS.aiModelId
+    ),
+    aiVocalMix: normalizeUnit(
+      readNumber(base.aiVocalMix, DEFAULT_SETTINGS.aiVocalMix)
     )
   } : { ...DEFAULT_SETTINGS };
   const raw = input && typeof input === "object" ? input : {};
@@ -147,8 +187,101 @@ function sanitizeSettings(input, base = DEFAULT_SETTINGS) {
       readNumber(raw.outputGain, safeBase.outputGain),
       0.5,
       1.5
+    ),
+    removalEngine: readEnum(
+      raw.removalEngine,
+      VALID_REMOVAL_ENGINES,
+      safeBase.removalEngine
+    ),
+    aiModelId: readEnum(
+      raw.aiModelId,
+      VALID_AI_MODEL_IDS,
+      safeBase.aiModelId
+    ),
+    aiVocalMix: normalizeUnit(
+      readNumber(raw.aiVocalMix, safeBase.aiVocalMix)
     )
   };
+}
+
+// extension/offscreen/ai/model-catalog.js
+var DEFAULT_AI_MODEL_ID = "mdx-kara";
+var AI_MODELS = Object.freeze({
+  "mdx-kara": Object.freeze({
+    id: "mdx-kara",
+    name: "UVR MDX-Net Karaoke",
+    shortLabel: "\u8F15\u91CF KTV (30 MB)",
+    description: "\u5C08\u9580\u53BB\u9664\u4E3B\u5531\u4EBA\u8072\u4E26\u4FDD\u7559\u81EA\u7136\u548C\u8072\uFF0C\u63A8\u8AD6\u6700\u5FEB\uFF0C\u6700\u9069\u5408\u5373\u6642 KTV \u4F34\u5531\u3002",
+    fileName: "UVR_MDXNET_KARA.onnx",
+    url: "https://huggingface.co/notabilia/uvr5-models/resolve/main/UVR_MDXNET_KARA.onnx",
+    license: "MIT",
+    sizeBytes: 29704436,
+    sha256: "e3167c87333a48548413e972a286bf40bf5694001d2853861eb1435953f02d63",
+    uvrHash: "2f5501189a2f6db6349916fabe8c90de",
+    downloadable: true,
+    // Verified UVR5 MDX-Net metadata (mdx_dim_t_set = 8 -> dimT = 2^8 = 256)
+    nFft: 6144,
+    hopLength: 1024,
+    dimF: 2048,
+    dimT: 256,
+    compensate: 1.035,
+    primaryStem: "Vocals",
+    isKaraoke: true,
+    sampleRate: 44100
+  }),
+  "mdx-inst-hq3": Object.freeze({
+    id: "mdx-inst-hq3",
+    name: "UVR MDX-Net Inst HQ 3",
+    shortLabel: "\u9AD8\u97F3\u8CEA\u7D14\u4F34\u594F (67 MB)",
+    description: "\u5168\u983B\u6BB5\u9AD8\u89E3\u6790\u5EA6\u7D14\u4F34\u594F\u5206\u96E2\uFF08\u542B\u53BB\u9664\u5408\u8072\uFF09\uFF0C\u5206\u96E2\u66F4\u5FB9\u5E95\u4F46\u8F03\u5403 GPU\u3002",
+    fileName: "UVR-MDX-NET-Inst_HQ_3.onnx",
+    url: "https://huggingface.co/notabilia/uvr5-models/resolve/main/UVR-MDX-NET-Inst_HQ_3.onnx",
+    license: "MIT",
+    sizeBytes: 66759214,
+    sha256: "317554b07fe1ea5279a77f2b1520a41ea4b93432560c4ffd08792c30fddf9adc",
+    uvrHash: "55657dd70583b0fedfba5f67df11d711",
+    downloadable: true,
+    // Verified UVR5 MDX-Net metadata (mdx_dim_t_set = 8 -> dimT = 2^8 = 256)
+    nFft: 6144,
+    hopLength: 1024,
+    dimF: 3072,
+    dimT: 256,
+    compensate: 1.022,
+    primaryStem: "Instrumental",
+    isKaraoke: false,
+    sampleRate: 44100
+  }),
+  custom: Object.freeze({
+    id: "custom",
+    name: "\u81EA\u8A02\u672C\u6A5F ONNX \u6A21\u578B",
+    shortLabel: "\u672C\u6A5F\u532F\u5165 (.onnx)",
+    description: "\u5F9E\u672C\u6A5F\u532F\u5165\u6A19\u6E96 UVR5 MDX-Net `.onnx` \u6A21\u578B\uFF08\u81EA\u52D5\u5075\u6E2C\u5F35\u91CF\u7DAD\u5EA6\uFF09\u3002",
+    fileName: "custom.onnx",
+    url: null,
+    license: "User-provided",
+    sizeBytes: 0,
+    sha256: null,
+    uvrHash: null,
+    downloadable: false,
+    // Sensible MDX-Net defaults; worker overrides dimF/dimT/nFft from session input shape
+    nFft: 6144,
+    hopLength: 1024,
+    dimF: 2048,
+    dimT: 256,
+    compensate: 1.035,
+    primaryStem: "Instrumental",
+    isKaraoke: false,
+    sampleRate: 44100
+  })
+});
+function isKnownAiModelId(modelId) {
+  return typeof modelId === "string" && Object.prototype.hasOwnProperty.call(AI_MODELS, modelId);
+}
+function getAiModelSpec(modelId) {
+  if (isKnownAiModelId(modelId)) {
+    return AI_MODELS[modelId];
+  }
+  return AI_MODELS[DEFAULT_AI_MODEL_ID];
 }
 
 // extension/shared/state-helpers.js
@@ -19849,6 +19982,27 @@ var DEFAULT_RTC_STATUS = Object.freeze({
   micLevel: 0,
   error: ""
 });
+var HF_PERMISSION_ORIGINS = Object.freeze([
+  "https://huggingface.co/*",
+  "https://*.hf.co/*"
+]);
+var DEFAULT_LOCAL_AUDIO_SETTINGS = Object.freeze({
+  removalEngine: DEFAULT_SETTINGS.removalEngine,
+  aiModelId: DEFAULT_SETTINGS.aiModelId,
+  aiVocalMix: DEFAULT_SETTINGS.aiVocalMix
+});
+var DEFAULT_AI_STATUS = Object.freeze({
+  webgpuAvailable: false,
+  backend: "none",
+  state: "idle",
+  activeModelId: DEFAULT_SETTINGS.aiModelId,
+  downloadProgress: null,
+  cachedModels: [],
+  rtf: null,
+  latencySec: null,
+  fallbackReason: null,
+  error: null
+});
 var SIGNAL_KIND_ORDER = Object.freeze({
   "join-request": 0,
   offer: 1,
@@ -19917,6 +20071,46 @@ function serializeKtvSettings(settings, base = DEFAULT_SETTINGS) {
     outputGain: Number(clean.outputGain)
   };
 }
+function extractLocalAudioSettings(raw, base = DEFAULT_LOCAL_AUDIO_SETTINGS) {
+  const clean = sanitizeSettings(raw, { ...DEFAULT_SETTINGS, ...base });
+  return {
+    removalEngine: clean.removalEngine,
+    aiModelId: clean.aiModelId,
+    aiVocalMix: clean.aiVocalMix
+  };
+}
+function normalizeAiStatus(raw, prev = DEFAULT_AI_STATUS) {
+  const source = raw && typeof raw.status === "object" && raw.status !== null ? raw.status : raw && typeof raw === "object" ? raw : {};
+  const has = (key) => Object.prototype.hasOwnProperty.call(source, key);
+  let downloadProgress = prev.downloadProgress ? { ...prev.downloadProgress } : null;
+  if (has("downloadProgress")) {
+    const dp = source.downloadProgress;
+    if (dp && typeof dp === "object") {
+      downloadProgress = {
+        modelId: typeof dp.modelId === "string" && dp.modelId ? dp.modelId : typeof source.activeModelId === "string" ? source.activeModelId : prev.activeModelId,
+        loaded: typeof dp.loaded === "number" && Number.isFinite(dp.loaded) ? dp.loaded : 0,
+        total: typeof dp.total === "number" && Number.isFinite(dp.total) ? dp.total : 0,
+        percent: typeof dp.percent === "number" && Number.isFinite(dp.percent) ? clamp2(Math.round(dp.percent), 0, 100) : null
+      };
+    } else {
+      downloadProgress = null;
+    }
+  }
+  return {
+    webgpuAvailable: typeof source.webgpuAvailable === "boolean" ? source.webgpuAvailable : prev.webgpuAvailable,
+    backend: typeof source.backend === "string" ? source.backend : prev.backend,
+    state: typeof source.state === "string" ? source.state : prev.state,
+    activeModelId: typeof source.activeModelId === "string" && source.activeModelId ? source.activeModelId : prev.activeModelId,
+    downloadProgress,
+    cachedModels: Array.isArray(source.cachedModels) ? source.cachedModels.map(
+      (item) => item && typeof item === "object" ? { ...item } : item
+    ) : Array.isArray(prev.cachedModels) ? [...prev.cachedModels] : [],
+    rtf: has("rtf") ? typeof source.rtf === "number" && Number.isFinite(source.rtf) ? source.rtf : null : prev.rtf,
+    latencySec: has("latencySec") ? typeof source.latencySec === "number" && Number.isFinite(source.latencySec) ? source.latencySec : null : prev.latencySec,
+    fallbackReason: has("fallbackReason") ? typeof source.fallbackReason === "string" && source.fallbackReason ? source.fallbackReason : null : prev.fallbackReason,
+    error: has("error") ? typeof source.error === "string" && source.error ? source.error : null : prev.error
+  };
+}
 function ktvSettingsEqual(a, b) {
   if (!a || !b) return false;
   return Boolean(a.vocalRemovalEnabled) === Boolean(b.vocalRemovalEnabled) && Math.abs((a.vocalStrength ?? 0) - (b.vocalStrength ?? 0)) < 1e-4 && Math.abs((a.bassPreserve ?? 0) - (b.bassPreserve ?? 0)) < 1e-4 && Math.abs((a.bassCutoffHz ?? 0) - (b.bassCutoffHz ?? 0)) < 1e-4 && Math.abs((a.pitchSemitones ?? 0) - (b.pitchSemitones ?? 0)) < 1e-4 && Boolean(a.formantCompensation) === Boolean(b.formantCompensation) && Math.abs((a.outputGain ?? 1) - (b.outputGain ?? 1)) < 1e-4;
@@ -19947,6 +20141,8 @@ var RoomController = class {
       activeTab: null,
       rtcStatus: { ...DEFAULT_RTC_STATUS },
       micSettings: { ...DEFAULT_MIC_SETTINGS },
+      localAudioSettings: { ...DEFAULT_LOCAL_AUDIO_SETTINGS },
+      aiStatus: { ...DEFAULT_AI_STATUS, cachedModels: [] },
       remoteVolume: 0.9,
       syncStatus: "idle",
       pendingMicPermission: false,
@@ -19969,6 +20165,8 @@ var RoomController = class {
     this._suppressPlayerReportUntil = 0;
     this._lastPlayerReportMs = 0;
     this._reconcileInFlight = false;
+    this._hasLocalAudioSelection = false;
+    this._aiDownloadInFlight = false;
     this._handleRuntimeMessage = this._handleRuntimeMessage.bind(this);
     this._handleTabChange = this._handleTabChange.bind(this);
   }
@@ -19976,7 +20174,13 @@ var RoomController = class {
     return {
       ...this._state,
       micSettings: { ...this._state.micSettings },
-      rtcStatus: { ...this._state.rtcStatus }
+      rtcStatus: { ...this._state.rtcStatus },
+      localAudioSettings: { ...this._state.localAudioSettings },
+      aiStatus: {
+        ...this._state.aiStatus,
+        cachedModels: Array.isArray(this._state.aiStatus.cachedModels) ? [...this._state.aiStatus.cachedModels] : [],
+        downloadProgress: this._state.aiStatus.downloadProgress ? { ...this._state.aiStatus.downloadProgress } : null
+      }
     };
   }
   _emit() {
@@ -20021,6 +20225,7 @@ var RoomController = class {
     }
     await this.refreshActiveTab();
     await this._refreshRtcStatus();
+    await this.refreshAiStatus();
     this._unsubAuth = subscribeAuthState((firebaseUser) => {
       const prevUid = this._state.user?.uid ?? null;
       const nextUser = firebaseUser ? {
@@ -20084,6 +20289,69 @@ var RoomController = class {
   _handleTabChange() {
     void this.refreshActiveTab();
   }
+  _buildLocalEngineSettings(roomKtvSettings, localOverride = null) {
+    const baseRoom = serializeKtvSettings(
+      roomKtvSettings || this._state.room?.ktvSettings || DEFAULT_SETTINGS
+    );
+    const local = localOverride ? extractLocalAudioSettings(localOverride, this._state.localAudioSettings) : this._state.localAudioSettings;
+    return sanitizeSettings({
+      ...baseRoom,
+      removalEngine: local.removalEngine,
+      aiModelId: local.aiModelId,
+      aiVocalMix: local.aiVocalMix
+    });
+  }
+  _syncLocalAudioSettingsFromPayload(payload) {
+    if (!payload || typeof payload !== "object" || !payload.settings) {
+      return null;
+    }
+    const isAuthoritative = Boolean(payload.active) || payload.captureState === "starting" || Boolean(payload.hasSavedMemory);
+    if (!isAuthoritative && this._hasLocalAudioSelection) {
+      return null;
+    }
+    return extractLocalAudioSettings(payload.settings, this._state.localAudioSettings);
+  }
+  isModelCached(modelId) {
+    const list = this._state.aiStatus?.cachedModels;
+    if (!Array.isArray(list) || !modelId) {
+      return false;
+    }
+    return list.some(
+      (entry) => typeof entry === "string" ? entry === modelId : entry?.id === modelId
+    );
+  }
+  async _requestModelDownloadPermission() {
+    if (typeof chrome === "undefined" || !chrome.permissions || typeof chrome.permissions.request !== "function") {
+      return true;
+    }
+    try {
+      return Boolean(
+        await chrome.permissions.request({
+          origins: [...HF_PERMISSION_ORIGINS]
+        })
+      );
+    } catch {
+      return false;
+    }
+  }
+  async refreshAiStatus() {
+    const res = await this._sendToBackground(MSG.AI_GET_STATUS);
+    if (res && res.ok) {
+      this._onAiStatusChanged(res);
+    }
+    return this._state.aiStatus;
+  }
+  _onAiStatusChanged(message) {
+    const prevState = this._state.aiStatus?.state;
+    const nextAiStatus = normalizeAiStatus(message, this._state.aiStatus);
+    this._setState({ aiStatus: nextAiStatus });
+    if (prevState !== "fallback" && nextAiStatus.state === "fallback") {
+      this.showNotice(
+        nextAiStatus.fallbackReason || "\u7B97\u529B\u4E0D\u8DB3\uFF0C\u5DF2\u81EA\u52D5\u5207\u56DE\u6975\u901F DSP \u6A21\u5F0F\u3002",
+        6e3
+      );
+    }
+  }
   async refreshActiveTab() {
     const prevActive = Boolean(this._state.activeTab?.active);
     const res = await this._sendToBackground(MSG.GET_ACTIVE_TAB_INFO, {
@@ -20099,7 +20367,12 @@ var RoomController = class {
         capturable: Boolean(res.capturable),
         active: Boolean(res.active)
       };
-      this._setState({ activeTab: tabInfo });
+      const syncedLocal = this._syncLocalAudioSettingsFromPayload(res);
+      const statePatch = { activeTab: tabInfo };
+      if (syncedLocal) {
+        statePatch.localAudioSettings = syncedLocal;
+      }
+      this._setState(statePatch);
       if (!prevActive && tabInfo.active && this._state.room?.ktvSettings) {
         const myUid = this._state.user?.uid;
         const isListeningToRemote = Boolean(
@@ -20109,7 +20382,7 @@ var RoomController = class {
           const sanitized = serializeKtvSettings(this._state.room.ktvSettings);
           const applyRes = await this._sendToBackground(MSG.UPDATE_SETTINGS, {
             tabId: tabInfo.tabId,
-            settings: sanitized
+            settings: this._buildLocalEngineSettings(sanitized)
           });
           if (applyRes?.ok) {
             this._lastAppliedKtvSettings = sanitized;
@@ -20149,10 +20422,11 @@ var RoomController = class {
     const desiredSettings = serializeKtvSettings(
       this._state.room?.ktvSettings || DEFAULT_SETTINGS
     );
+    const localEngineSettings = this._buildLocalEngineSettings(desiredSettings);
     const streamId = streamIdPromise ? await streamIdPromise : null;
     const payload = {
       tabId: tab.tabId,
-      settings: desiredSettings
+      settings: localEngineSettings
     };
     if (streamId) {
       payload.streamId = streamId;
@@ -20194,7 +20468,7 @@ var RoomController = class {
     if (!message || typeof message !== "object") {
       return;
     }
-    if (message.target && message.target !== TARGETS.SIDEPANEL && message.type !== MSG.STATE_CHANGED) {
+    if (message.target && message.target !== TARGETS.SIDEPANEL && message.type !== MSG.STATE_CHANGED && message.type !== MSG.AI_STATUS_CHANGED) {
       return;
     }
     switch (message.type) {
@@ -20210,9 +20484,21 @@ var RoomController = class {
       case MSG.MIC_PERMISSION_GRANTED:
         void this._onMicPermissionGranted();
         break;
-      case MSG.STATE_CHANGED:
+      case MSG.AI_STATUS_CHANGED:
+        this._onAiStatusChanged(message);
+        break;
+      case MSG.STATE_CHANGED: {
+        const statePayload = message.state && typeof message.state === "object" ? message.state : message;
+        const activeTabId = this._state.activeTab?.tabId ?? null;
+        if (statePayload.settings && (activeTabId === null || statePayload.tabId === activeTabId)) {
+          const syncedLocal = this._syncLocalAudioSettingsFromPayload(statePayload);
+          if (syncedLocal) {
+            this._setState({ localAudioSettings: syncedLocal });
+          }
+        }
         void this.refreshActiveTab();
         break;
+      }
       default:
         break;
     }
@@ -20843,7 +21129,7 @@ var RoomController = class {
           if (tab?.tabId && tab.active) {
             const applyRes = await this._sendToBackground(MSG.UPDATE_SETTINGS, {
               tabId: tab.tabId,
-              settings: sanitized
+              settings: this._buildLocalEngineSettings(sanitized)
             });
             if (applyRes?.ok) {
               this._lastAppliedKtvSettings = sanitized;
@@ -20874,7 +21160,7 @@ var RoomController = class {
     if (tab?.tabId && tab.capturable && !tab.active) {
       const enableRes = await this._sendToBackground(MSG.ENABLE_CAPTURE, {
         tabId: tab.tabId,
-        settings: serializeKtvSettings(room.ktvSettings || DEFAULT_SETTINGS)
+        settings: this._buildLocalEngineSettings(room.ktvSettings || DEFAULT_SETTINGS)
       });
       await this.refreshActiveTab();
       if (!enableRes?.ok) {
@@ -20883,7 +21169,7 @@ var RoomController = class {
     } else if (tab?.tabId && tab.active && room.ktvSettings) {
       await this._sendToBackground(MSG.UPDATE_SETTINGS, {
         tabId: tab.tabId,
-        settings: serializeKtvSettings(room.ktvSettings)
+        settings: this._buildLocalEngineSettings(room.ktvSettings)
       });
     }
     const latestTab = this._state.activeTab;
@@ -20990,6 +21276,7 @@ var RoomController = class {
       return;
     }
     const nextSettings = serializeKtvSettings(patch, room.ktvSettings || DEFAULT_SETTINGS);
+    const localEngineSettings = this._buildLocalEngineSettings(nextSettings);
     const streamIdPromise = activeTab?.tabId && activeTab.capturable && !activeTab.active ? this._tryAcquireStreamIdForTab(activeTab.tabId) : null;
     const targetTab = activeTab?.tabId ? activeTab : await this.refreshActiveTab();
     if (targetTab?.tabId && targetTab.capturable) {
@@ -20998,7 +21285,7 @@ var RoomController = class {
         const streamId = streamIdPromise ? await streamIdPromise : null;
         const enablePayload = {
           tabId: targetTab.tabId,
-          settings: nextSettings
+          settings: localEngineSettings
         };
         if (streamId) {
           enablePayload.streamId = streamId;
@@ -21008,7 +21295,7 @@ var RoomController = class {
       } else {
         captureRes = await this._sendToBackground(MSG.UPDATE_SETTINGS, {
           tabId: targetTab.tabId,
-          settings: nextSettings
+          settings: localEngineSettings
         });
       }
       if (captureRes && captureRes.ok) {
@@ -21031,6 +21318,204 @@ var RoomController = class {
     } catch (error) {
       this.setError(handleFirestoreError(error, OperationType.UPDATE, roomPath));
     }
+  }
+  async setRemovalEngine(engine) {
+    const { room, roomId, user, activeTab } = this._state;
+    if (!room || !roomId || !user) return false;
+    if (!canControlRoom(room, user.uid)) {
+      this.setError("\u53EA\u6709\u623F\u4E3B\u6216\u76EE\u524D\u4E3B\u5531\u53EF\u4EE5\u5207\u63DB\u53BB\u4EBA\u8072\u5F15\u64CE\u3002");
+      return false;
+    }
+    const nextEngine = engine === REMOVAL_ENGINES.AI ? REMOVAL_ENGINES.AI : REMOVAL_ENGINES.DSP;
+    let targetModelId = this._state.localAudioSettings.aiModelId || this._state.aiStatus.activeModelId || AI_MODEL_IDS.MDX_KARA;
+    if (nextEngine === REMOVAL_ENGINES.AI && targetModelId === AI_MODEL_IDS.CUSTOM && !this.isModelCached(AI_MODEL_IDS.CUSTOM)) {
+      targetModelId = AI_MODEL_IDS.MDX_KARA;
+    }
+    const needsDownload = nextEngine === REMOVAL_ENGINES.AI && targetModelId !== AI_MODEL_IDS.CUSTOM && !this.isModelCached(targetModelId);
+    const permissionPromise = needsDownload ? this._requestModelDownloadPermission() : null;
+    const shouldAutoCapture = nextEngine === REMOVAL_ENGINES.AI || Boolean(room.ktvSettings?.vocalRemovalEnabled);
+    const streamIdPromise = shouldAutoCapture && activeTab?.tabId && activeTab.capturable && !activeTab.active ? this._tryAcquireStreamIdForTab(activeTab.tabId) : null;
+    if (permissionPromise) {
+      const granted = await permissionPromise;
+      if (!granted) {
+        this.setError(
+          "\u9700\u8981\u6388\u6B0A\u9023\u7DDA\u81F3 Hugging Face \u624D\u80FD\u4E0B\u8F09 AI \u4F34\u594F\u6A21\u578B\uFF08\u7D04 30 MB\uFF09\uFF1B\u4F60\u4E5F\u53EF\u4EE5\u5728\u64F4\u5145\u529F\u80FD\u5F48\u7A97\u532F\u5165\u672C\u6A5F .onnx \u6A21\u578B\u3002"
+        );
+        return false;
+      }
+    }
+    this.clearError();
+    const nextLocal = extractLocalAudioSettings(
+      { removalEngine: nextEngine, aiModelId: targetModelId },
+      this._state.localAudioSettings
+    );
+    this._hasLocalAudioSelection = true;
+    this._setState({ localAudioSettings: nextLocal });
+    const currentRoomKtv = serializeKtvSettings(room.ktvSettings || DEFAULT_SETTINGS);
+    const nextRoomKtv = nextEngine === REMOVAL_ENGINES.AI ? serializeKtvSettings({ vocalRemovalEnabled: true }, currentRoomKtv) : currentRoomKtv;
+    const localEngineSettings = this._buildLocalEngineSettings(nextRoomKtv, nextLocal);
+    const targetTab = activeTab?.tabId ? activeTab : await this.refreshActiveTab();
+    if (targetTab?.tabId && targetTab.capturable) {
+      let captureRes;
+      if (!targetTab.active && shouldAutoCapture) {
+        const streamId = streamIdPromise ? await streamIdPromise : null;
+        const enablePayload = {
+          tabId: targetTab.tabId,
+          settings: localEngineSettings
+        };
+        if (streamId) {
+          enablePayload.streamId = streamId;
+        }
+        captureRes = await this._sendToBackground(MSG.ENABLE_CAPTURE, enablePayload);
+        await this.refreshActiveTab();
+      } else {
+        captureRes = await this._sendToBackground(MSG.UPDATE_SETTINGS, {
+          tabId: targetTab.tabId,
+          settings: localEngineSettings,
+          autoStart: shouldAutoCapture
+        });
+      }
+      if (captureRes && captureRes.ok) {
+        this._lastAppliedKtvSettings = nextRoomKtv;
+        this.clearError();
+      } else {
+        this.setError(this._formatLocalCaptureHint(captureRes?.error));
+      }
+    } else if (shouldAutoCapture) {
+      this.setError("\u627E\u4E0D\u5230\u53EF\u8655\u7406\u97F3\u8A0A\u7684 YouTube \u5206\u9801\uFF0C\u8ACB\u5148\u5207\u63DB\u81F3 YouTube \u64AD\u653E\u9801\u9762\u3002");
+    }
+    if (nextEngine === REMOVAL_ENGINES.AI && !currentRoomKtv.vocalRemovalEnabled) {
+      const db = getDbInstance();
+      if (db) {
+        const roomPath = `rooms/${roomId}`;
+        try {
+          await updateDoc(doc(db, "rooms", roomId), {
+            ktvSettings: nextRoomKtv,
+            updatedAt: serverTimestamp()
+          });
+        } catch (error) {
+          this.setError(handleFirestoreError(error, OperationType.UPDATE, roomPath));
+        }
+      }
+    }
+    if (needsDownload && !this._aiDownloadInFlight) {
+      this._aiDownloadInFlight = true;
+      if (this._state.aiStatus.state !== "downloading" && this._state.aiStatus.state !== "loading") {
+        this._setState({
+          aiStatus: {
+            ...this._state.aiStatus,
+            state: "downloading",
+            activeModelId: targetModelId,
+            error: null,
+            fallbackReason: null
+          }
+        });
+      }
+      try {
+        const dlRes = await this._sendToBackground(MSG.AI_DOWNLOAD_MODEL, {
+          modelId: targetModelId
+        });
+        if (!dlRes || !dlRes.ok) {
+          const errMsg = dlRes?.error || "AI \u6A21\u578B\u4E0B\u8F09\u5931\u6557\uFF0C\u5DF2\u7DAD\u6301\u6975\u901F DSP \u6A21\u5F0F\u3002";
+          const revertedLocal = {
+            ...this._state.localAudioSettings,
+            removalEngine: REMOVAL_ENGINES.DSP
+          };
+          this._setState({
+            localAudioSettings: revertedLocal,
+            aiStatus: {
+              ...this._state.aiStatus,
+              state: "error",
+              error: errMsg
+            }
+          });
+          this.setError(errMsg);
+          const latestTab = this._state.activeTab;
+          if (latestTab?.tabId && latestTab.capturable) {
+            const revertedEngineSettings = this._buildLocalEngineSettings(
+              this._state.room?.ktvSettings || nextRoomKtv,
+              revertedLocal
+            );
+            await this._sendToBackground(MSG.UPDATE_SETTINGS, {
+              tabId: latestTab.tabId,
+              settings: revertedEngineSettings,
+              autoStart: false
+            });
+          }
+          return false;
+        }
+        await this.refreshAiStatus();
+      } finally {
+        this._aiDownloadInFlight = false;
+      }
+    }
+    return true;
+  }
+  async setAiVocalMix(mix) {
+    const { room, roomId, user, activeTab } = this._state;
+    if (!room || !roomId || !user) return false;
+    if (!canControlRoom(room, user.uid)) {
+      this.setError("\u53EA\u6709\u623F\u4E3B\u6216\u76EE\u524D\u4E3B\u5531\u53EF\u4EE5\u8ABF\u6574\u539F\u5531\u5C0E\u5531\u97F3\u91CF\u3002");
+      return false;
+    }
+    const safeMix = clamp2(Number(mix) || 0, 0, 1);
+    const nextLocal = extractLocalAudioSettings(
+      { aiVocalMix: safeMix },
+      this._state.localAudioSettings
+    );
+    this._hasLocalAudioSelection = true;
+    this._setState({ localAudioSettings: nextLocal });
+    const streamIdPromise = activeTab?.tabId && activeTab.capturable && !activeTab.active ? this._tryAcquireStreamIdForTab(activeTab.tabId) : null;
+    const currentRoomKtv = serializeKtvSettings(room.ktvSettings || DEFAULT_SETTINGS);
+    const nextRoomKtv = serializeKtvSettings(
+      { vocalRemovalEnabled: true },
+      currentRoomKtv
+    );
+    const localEngineSettings = this._buildLocalEngineSettings(nextRoomKtv, nextLocal);
+    const targetTab = activeTab?.tabId ? activeTab : await this.refreshActiveTab();
+    if (targetTab?.tabId && targetTab.capturable) {
+      let captureRes;
+      if (!targetTab.active) {
+        const streamId = streamIdPromise ? await streamIdPromise : null;
+        const enablePayload = {
+          tabId: targetTab.tabId,
+          settings: localEngineSettings
+        };
+        if (streamId) {
+          enablePayload.streamId = streamId;
+        }
+        captureRes = await this._sendToBackground(MSG.ENABLE_CAPTURE, enablePayload);
+        await this.refreshActiveTab();
+      } else {
+        captureRes = await this._sendToBackground(MSG.UPDATE_SETTINGS, {
+          tabId: targetTab.tabId,
+          settings: localEngineSettings
+        });
+      }
+      if (captureRes && captureRes.ok) {
+        this._lastAppliedKtvSettings = nextRoomKtv;
+        this.clearError();
+      } else {
+        this.setError(this._formatLocalCaptureHint(captureRes?.error));
+      }
+    } else {
+      this.setError("\u627E\u4E0D\u5230\u53EF\u8655\u7406\u97F3\u8A0A\u7684 YouTube \u5206\u9801\uFF0C\u8ACB\u5148\u5207\u63DB\u81F3 YouTube \u64AD\u653E\u9801\u9762\u3002");
+    }
+    if (!currentRoomKtv.vocalRemovalEnabled) {
+      const db = getDbInstance();
+      if (db) {
+        const roomPath = `rooms/${roomId}`;
+        try {
+          await updateDoc(doc(db, "rooms", roomId), {
+            ktvSettings: nextRoomKtv,
+            updatedAt: serverTimestamp()
+          });
+        } catch (error) {
+          this.setError(handleFirestoreError(error, OperationType.UPDATE, roomPath));
+        }
+      }
+    }
+    return true;
   }
   async updatePlayback(status, positionSec, { syncLocal = true } = {}) {
     const { room, roomId, user, activeTab } = this._state;
@@ -21438,8 +21923,20 @@ var el = {
   playPauseBtn: document.getElementById("play-pause-btn"),
   nextSongBtn: document.getElementById("next-song-btn"),
   roomVocalToggle: document.getElementById("room-vocal-toggle"),
+  roomEngineSegmented: document.getElementById("room-engine-segmented"),
+  roomEngineDspBtn: document.getElementById("room-engine-dsp-btn"),
+  roomEngineAiBtn: document.getElementById("room-engine-ai-btn"),
+  roomDspStrengthGroup: document.getElementById("room-dsp-strength-group"),
   roomVocalStrength: document.getElementById("room-vocal-strength"),
   roomVocalStrengthValue: document.getElementById("room-vocal-strength-value"),
+  roomAiPanel: document.getElementById("room-ai-panel"),
+  roomAiStatusBox: document.getElementById("room-ai-status-box"),
+  roomAiStatusText: document.getElementById("room-ai-status-text"),
+  roomAiActionBtn: document.getElementById("room-ai-action-btn"),
+  roomAiProgress: document.getElementById("room-ai-progress"),
+  roomAiVocalMix: document.getElementById("room-ai-vocal-mix"),
+  roomAiVocalMixValue: document.getElementById("room-ai-vocal-mix-value"),
+  roomAiPresetButtons: Array.from(document.querySelectorAll(".ai-preset-btn")),
   roomPitchDown: document.getElementById("room-pitch-down"),
   roomPitchReset: document.getElementById("room-pitch-reset"),
   roomPitchReadout: document.getElementById("room-pitch-readout"),
@@ -21503,11 +22000,25 @@ var el = {
 var activeSliderId = null;
 var ktvThrottleTimer = null;
 var pendingKtvPatch = null;
+var aiMixThrottleTimer = null;
+var pendingAiMix = null;
 var micThrottleTimer = null;
 var pendingMicPatch = null;
 var lastThumbVideoId = "";
 var lastRenderedReactionsKey = "";
 var controller = new RoomController(render);
+function formatMb(bytes) {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) {
+    return "0.0";
+  }
+  return (bytes / (1024 * 1024)).toFixed(1);
+}
+function syncAiPresetButtons(pct) {
+  for (const btn of el.roomAiPresetButtons) {
+    const targetPct = Number(btn.dataset.aiMix);
+    btn.setAttribute("aria-pressed", String(pct === targetPct));
+  }
+}
 function syncSliderVisual(slider, ariaText) {
   if (!slider) return;
   slider.style.setProperty("--attr-min", slider.min || "0");
@@ -21556,6 +22067,19 @@ function queueKtvPatch(patch) {
   pendingKtvPatch = { ...pendingKtvPatch || {}, ...patch };
   if (!ktvThrottleTimer) {
     ktvThrottleTimer = setTimeout(flushKtvPatch, SLIDER_THROTTLE_MS);
+  }
+}
+function flushAiMix() {
+  aiMixThrottleTimer = null;
+  if (pendingAiMix === null) return;
+  const mix = pendingAiMix;
+  pendingAiMix = null;
+  void controller.setAiVocalMix(mix);
+}
+function queueAiMix(mix) {
+  pendingAiMix = mix;
+  if (!aiMixThrottleTimer) {
+    aiMixThrottleTimer = setTimeout(flushAiMix, SLIDER_THROTTLE_MS);
   }
 }
 function flushMicPatch() {
@@ -21627,6 +22151,113 @@ function renderLobby(state) {
     el.lobbyCurrentSongBox.hidden = true;
   }
 }
+function renderAiControls(state, ktv) {
+  const localAudio = state.localAudioSettings || DEFAULT_SETTINGS;
+  const aiStatus = state.aiStatus || {};
+  const isAiEngine = localAudio.removalEngine === REMOVAL_ENGINES.AI;
+  if (el.roomEngineDspBtn && el.roomEngineAiBtn) {
+    el.roomEngineDspBtn.setAttribute("aria-pressed", String(!isAiEngine));
+    el.roomEngineAiBtn.setAttribute("aria-pressed", String(isAiEngine));
+  }
+  if (el.roomDspStrengthGroup) {
+    el.roomDspStrengthGroup.hidden = isAiEngine;
+  }
+  if (el.roomAiPanel) {
+    el.roomAiPanel.hidden = !isAiEngine;
+  }
+  if (!isAiEngine) {
+    return;
+  }
+  const activeModelId = localAudio.aiModelId || aiStatus.activeModelId || AI_MODEL_IDS.MDX_KARA;
+  const isCached = controller.isModelCached(activeModelId);
+  const aiState = aiStatus.state || "idle";
+  if (el.roomAiStatusBox) {
+    el.roomAiStatusBox.dataset.aiState = aiState;
+  }
+  let statusText = "";
+  let showProgress = false;
+  let progressValue = null;
+  let actionLabel = "";
+  if (aiState === "downloading") {
+    showProgress = true;
+    const dp = aiStatus.downloadProgress;
+    if (dp && typeof dp.percent === "number" && Number.isFinite(dp.percent)) {
+      progressValue = Math.min(100, Math.max(0, Math.round(dp.percent)));
+      statusText = dp.total > 0 ? `\u4E0B\u8F09 AI \u6A21\u578B\u4E2D ${progressValue}% \xB7 ${formatMb(dp.loaded)} / ${formatMb(dp.total)} MB` : `\u4E0B\u8F09 AI \u6A21\u578B\u4E2D ${progressValue}%`;
+    } else {
+      statusText = "\u4E0B\u8F09 AI \u6A21\u578B\u4E2D\u2026";
+    }
+  } else if (aiState === "loading") {
+    showProgress = true;
+    statusText = "\u8F09\u5165 AI \u6A21\u578B\u4E2D\u2026";
+  } else if (aiState === "warming") {
+    showProgress = true;
+    statusText = "AI \u6696\u6A5F\u7DE9\u885D\u4E2D\u2026";
+  } else if (aiState === "ready") {
+    const latency = typeof aiStatus.latencySec === "number" && Number.isFinite(aiStatus.latencySec) && aiStatus.latencySec > 0 ? aiStatus.latencySec.toFixed(1) : "2.0";
+    if (!ktv.vocalRemovalEnabled) {
+      statusText = "AI \u5F15\u64CE\u5C31\u7DD2\uFF08\u958B\u555F\u5373\u6642\u53BB\u4EBA\u8072\u7ACB\u5373\u751F\u6548\uFF09";
+    } else if (aiStatus.backend === "webgpu") {
+      statusText = `WebGPU \u52A0\u901F\u4E2D \xB7 \u5EF6\u9072 ~${latency}s`;
+    } else if (aiStatus.backend === "wasm") {
+      statusText = `WASM CPU \u6A21\u5F0F \xB7 \u5EF6\u9072 ~${latency}s`;
+    } else {
+      statusText = `AI \u4F34\u594F\u904B\u884C\u4E2D \xB7 \u5EF6\u9072 ~${latency}s`;
+    }
+  } else if (aiState === "fallback") {
+    statusText = aiStatus.fallbackReason ? `\u7B97\u529B\u4E0D\u8DB3\u5DF2\u81EA\u52D5\u5207\u56DE DSP\uFF08${aiStatus.fallbackReason}\uFF09` : "\u7B97\u529B\u4E0D\u8DB3\uFF0C\u5DF2\u81EA\u52D5\u5207\u56DE\u6975\u901F DSP";
+    actionLabel = "\u91CD\u8A66 AI";
+  } else if (aiState === "error") {
+    statusText = aiStatus.error || "AI \u5F15\u64CE\u767C\u751F\u932F\u8AA4";
+    actionLabel = "\u91CD\u8A66";
+  } else if (!isCached) {
+    if (activeModelId === AI_MODEL_IDS.CUSTOM) {
+      statusText = "\u5C1A\u672A\u532F\u5165\u672C\u6A5F .onnx \u6A21\u578B\uFF08\u8ACB\u81F3\u64F4\u5145\u5F48\u7A97\u532F\u5165\uFF09";
+    } else {
+      const spec = getAiModelSpec(activeModelId);
+      const approxMb = spec.sizeBytes > 0 ? Math.round(spec.sizeBytes / (1024 * 1024)) : 30;
+      statusText = `\u5C1A\u672A\u4E0B\u8F09 AI \u6A21\u578B\uFF08\u7D04 ${approxMb} MB\uFF09`;
+      actionLabel = "\u4E0B\u8F09";
+    }
+  } else if (!state.activeTab?.active) {
+    statusText = "AI \u6A21\u578B\u5DF2\u5C31\u7DD2\uFF08\u555F\u7528\u672C\u6A5F\u97F3\u6548\u5F8C\u751F\u6548\uFF09";
+  } else if (!ktv.vocalRemovalEnabled) {
+    statusText = "AI \u6A21\u578B\u5DF2\u5C31\u7DD2\uFF08\u958B\u555F\u5373\u6642\u53BB\u4EBA\u8072\u5373\u53EF\u4F7F\u7528\uFF09";
+  } else {
+    statusText = aiStatus.webgpuAvailable ? "WebGPU \u5C31\u7DD2 \xB7 \u555F\u52D5 AI \u4F34\u594F\u4E2D\u2026" : "AI \u6A21\u578B\u5DF2\u5C31\u7DD2 \xB7 \u555F\u52D5\u4E2D\u2026";
+  }
+  if (el.roomAiStatusText) {
+    el.roomAiStatusText.textContent = statusText;
+  }
+  if (el.roomAiProgress) {
+    el.roomAiProgress.hidden = !showProgress;
+    if (showProgress) {
+      if (progressValue === null) {
+        el.roomAiProgress.removeAttribute("value");
+      } else {
+        el.roomAiProgress.value = progressValue;
+      }
+    }
+  }
+  if (el.roomAiActionBtn) {
+    el.roomAiActionBtn.hidden = !actionLabel;
+    if (actionLabel) {
+      el.roomAiActionBtn.textContent = actionLabel;
+    }
+  }
+  const mixPct = Math.round((localAudio.aiVocalMix ?? 0) * 100);
+  if (el.roomAiVocalMix) {
+    if (activeSliderId !== el.roomAiVocalMix.id) {
+      el.roomAiVocalMix.value = String(mixPct);
+    }
+    const displayedPct = Number(el.roomAiVocalMix.value);
+    if (el.roomAiVocalMixValue) {
+      el.roomAiVocalMixValue.textContent = `${displayedPct}%`;
+    }
+    syncSliderVisual(el.roomAiVocalMix, `${displayedPct}%`);
+    syncAiPresetButtons(displayedPct);
+  }
+}
 function renderNowPlaying(state) {
   const { room, user, syncStatus, remoteVolume, rtcStatus } = state;
   const song = room?.currentSong || {};
@@ -21661,10 +22292,11 @@ function renderNowPlaying(state) {
   if (el.audioEngineStrip && el.audioEngineText && el.activateAudioBtn) {
     const tab = state.activeTab;
     const isAudioActive = Boolean(tab?.active);
+    const isAiActive = state.localAudioSettings?.removalEngine === REMOVAL_ENGINES.AI && ktv.vocalRemovalEnabled;
     el.audioEngineStrip.hidden = isListeningRemote;
     el.audioEngineStrip.dataset.active = String(isAudioActive);
     if (isAudioActive) {
-      el.audioEngineText.textContent = "\u672C\u6A5F\u97F3\u6548\u5F15\u64CE\u5DF2\u555F\u7528\u30FB\u53BB\u4EBA\u8072\u8207\u5347\u964D Key \u5373\u6642\u751F\u6548";
+      el.audioEngineText.textContent = isAiActive ? "\u672C\u6A5F\u97F3\u6548\u5DF2\u555F\u7528\u30FBAI \u4F34\u594F\u8207\u5347\u964D Key \u5373\u6642\u751F\u6548" : "\u672C\u6A5F\u97F3\u6548\u5F15\u64CE\u5DF2\u555F\u7528\u30FB\u53BB\u4EBA\u8072\u8207\u5347\u964D Key \u5373\u6642\u751F\u6548";
       el.activateAudioBtn.hidden = true;
     } else if (tab?.capturable === false) {
       el.audioEngineText.textContent = "\u8ACB\u5207\u63DB\u81F3 YouTube \u5206\u9801\u4EE5\u555F\u7528\u5373\u6642\u53BB\u4EBA\u8072\u8207\u5347\u964D Key";
@@ -21687,6 +22319,7 @@ function renderNowPlaying(state) {
     }
     el.roomVocalStrengthValue.textContent = `${vocalPct}%`;
     syncSliderVisual(el.roomVocalStrength, `${vocalPct}%`);
+    renderAiControls(state, ktv);
     const pitchLabel = formatPitchLabel(ktv.pitchSemitones);
     el.roomPitchReadout.textContent = pitchLabel;
     el.roomPitchDown.disabled = ktv.pitchSemitones <= -12;
@@ -22043,6 +22676,21 @@ function bindEvents() {
       vocalRemovalEnabled: el.roomVocalToggle.checked
     });
   });
+  if (el.roomEngineDspBtn) {
+    el.roomEngineDspBtn.addEventListener("click", () => {
+      void controller.setRemovalEngine(REMOVAL_ENGINES.DSP);
+    });
+  }
+  if (el.roomEngineAiBtn) {
+    el.roomEngineAiBtn.addEventListener("click", () => {
+      void controller.setRemovalEngine(REMOVAL_ENGINES.AI);
+    });
+  }
+  if (el.roomAiActionBtn) {
+    el.roomAiActionBtn.addEventListener("click", () => {
+      void controller.setRemovalEngine(REMOVAL_ENGINES.AI);
+    });
+  }
   el.roomVocalStrength.addEventListener("pointerdown", () => {
     activeSliderId = el.roomVocalStrength.id;
   });
@@ -22058,6 +22706,55 @@ function bindEvents() {
     syncSliderVisual(el.roomVocalStrength, `${pct}%`);
     void controller.updateKtvSettings({ vocalStrength: pct / 100 });
   });
+  if (el.roomAiVocalMix) {
+    el.roomAiVocalMix.addEventListener("pointerdown", () => {
+      activeSliderId = el.roomAiVocalMix.id;
+    });
+    el.roomAiVocalMix.addEventListener("input", () => {
+      const pct = Number(el.roomAiVocalMix.value);
+      if (el.roomAiVocalMixValue) {
+        el.roomAiVocalMixValue.textContent = `${pct}%`;
+      }
+      syncSliderVisual(el.roomAiVocalMix, `${pct}%`);
+      syncAiPresetButtons(pct);
+      queueAiMix(pct / 100);
+    });
+    el.roomAiVocalMix.addEventListener("change", () => {
+      activeSliderId = null;
+      if (aiMixThrottleTimer) {
+        clearTimeout(aiMixThrottleTimer);
+        aiMixThrottleTimer = null;
+      }
+      pendingAiMix = null;
+      const pct = Number(el.roomAiVocalMix.value);
+      if (el.roomAiVocalMixValue) {
+        el.roomAiVocalMixValue.textContent = `${pct}%`;
+      }
+      syncSliderVisual(el.roomAiVocalMix, `${pct}%`);
+      syncAiPresetButtons(pct);
+      void controller.setAiVocalMix(pct / 100);
+    });
+  }
+  for (const btn of el.roomAiPresetButtons) {
+    btn.addEventListener("click", () => {
+      const pct = Number(btn.dataset.aiMix);
+      if (!Number.isFinite(pct)) return;
+      if (aiMixThrottleTimer) {
+        clearTimeout(aiMixThrottleTimer);
+        aiMixThrottleTimer = null;
+      }
+      pendingAiMix = null;
+      if (el.roomAiVocalMix) {
+        el.roomAiVocalMix.value = String(pct);
+        syncSliderVisual(el.roomAiVocalMix, `${pct}%`);
+      }
+      if (el.roomAiVocalMixValue) {
+        el.roomAiVocalMixValue.textContent = `${pct}%`;
+      }
+      syncAiPresetButtons(pct);
+      void controller.setAiVocalMix(pct / 100);
+    });
+  }
   el.roomPitchDown.addEventListener("click", () => {
     const cur = sanitizeSettings(controller.getState().room?.ktvSettings).pitchSemitones;
     void controller.updateKtvSettings({ pitchSemitones: Math.max(-12, cur - 1) });
@@ -22209,6 +22906,7 @@ function bindEvents() {
   });
   for (const slider of [
     el.roomVocalStrength,
+    el.roomAiVocalMix,
     el.roomPitchSlider,
     el.remoteVolumeSlider,
     el.micGainSlider,

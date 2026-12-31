@@ -131,6 +131,9 @@ describe('createSongMemoryStore', () => {
         pitchSemitones: -25,
         formantCompensation: 0,
         outputGain: 5,
+        removalEngine: 'ai',
+        aiModelId: 'mdx-inst-hq3',
+        aiVocalMix: 2.5,
       },
       1000
     );
@@ -144,6 +147,9 @@ describe('createSongMemoryStore', () => {
       pitchSemitones: -12,
       formantCompensation: false,
       outputGain: 1.5,
+      removalEngine: 'ai',
+      aiModelId: 'mdx-inst-hq3',
+      aiVocalMix: 1,
     });
 
     // Simulate corrupted values already sitting in storage
@@ -158,6 +164,9 @@ describe('createSongMemoryStore', () => {
         pitchSemitones: 1.3,
         formantCompensation: true,
         outputGain: 0.1,
+        removalEngine: 'invalid-engine',
+        aiModelId: 'nonexistent-model',
+        aiVocalMix: -0.4,
       },
     };
 
@@ -167,6 +176,9 @@ describe('createSongMemoryStore', () => {
     expect(sanitizedRead.settings.bassCutoffHz).toBe(80);
     expect(sanitizedRead.settings.pitchSemitones).toBe(1.5);
     expect(sanitizedRead.settings.outputGain).toBe(0.5);
+    expect(sanitizedRead.settings.removalEngine).toBe(DEFAULT_SETTINGS.removalEngine);
+    expect(sanitizedRead.settings.aiModelId).toBe(DEFAULT_SETTINGS.aiModelId);
+    expect(sanitizedRead.settings.aiVocalMix).toBe(0);
   });
 
   it('enforces LRU eviction at MAX_SAVED_SONGS (500) and evicts the oldest entries', async () => {

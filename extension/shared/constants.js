@@ -45,6 +45,13 @@ export const MSG = Object.freeze({
   RTC_SIGNAL_OUT: 'RTC_SIGNAL_OUT',
   RTC_STATUS: 'RTC_STATUS',
   GET_RTC_STATUS: 'GET_RTC_STATUS',
+
+  // AI Vocal Separation (ONNX Runtime Web / MDX-Net)
+  AI_GET_STATUS: 'AI_GET_STATUS',
+  AI_DOWNLOAD_MODEL: 'AI_DOWNLOAD_MODEL',
+  AI_DELETE_MODEL: 'AI_DELETE_MODEL',
+  AI_IMPORT_MODEL: 'AI_IMPORT_MODEL',
+  AI_STATUS_CHANGED: 'AI_STATUS_CHANGED',
 });
 
 export const CAPTURE_STATES = Object.freeze({
@@ -54,6 +61,20 @@ export const CAPTURE_STATES = Object.freeze({
   STOPPING: 'stopping',
 });
 
+export const REMOVAL_ENGINES = Object.freeze({
+  DSP: 'dsp',
+  AI: 'ai',
+});
+
+export const AI_MODEL_IDS = Object.freeze({
+  MDX_KARA: 'mdx-kara',
+  MDX_INST_HQ3: 'mdx-inst-hq3',
+  CUSTOM: 'custom',
+});
+
+const VALID_REMOVAL_ENGINES = Object.freeze(Object.values(REMOVAL_ENGINES));
+const VALID_AI_MODEL_IDS = Object.freeze(Object.values(AI_MODEL_IDS));
+
 export const DEFAULT_SETTINGS = Object.freeze({
   vocalRemovalEnabled: false,
   vocalStrength: 0.85,
@@ -62,6 +83,9 @@ export const DEFAULT_SETTINGS = Object.freeze({
   pitchSemitones: 0,
   formantCompensation: false,
   outputGain: 1.0,
+  removalEngine: REMOVAL_ENGINES.DSP,
+  aiModelId: AI_MODEL_IDS.MDX_KARA,
+  aiVocalMix: 0,
 });
 
 export const MAX_SAVED_SONGS = 500;
@@ -88,10 +112,19 @@ function readBoolean(raw, fallback) {
   return raw === undefined ? Boolean(fallback) : Boolean(raw);
 }
 
+function readEnum(raw, validValues, fallback) {
+  return typeof raw === 'string' && validValues.includes(raw) ? raw : fallback;
+}
+
 function normalizePitch(value) {
   const clamped = clamp(value, -12, 12);
   const rounded = Math.round(clamped * 2) / 2;
   return rounded === 0 ? 0 : rounded;
+}
+
+function normalizeUnit(value) {
+  const clamped = clamp(value, 0, 1);
+  return clamped === 0 ? 0 : clamped;
 }
 
 export function sanitizeSettings(input, base = DEFAULT_SETTINGS) {
@@ -128,6 +161,19 @@ export function sanitizeSettings(input, base = DEFAULT_SETTINGS) {
             readNumber(base.outputGain, DEFAULT_SETTINGS.outputGain),
             0.5,
             1.5,
+          ),
+          removalEngine: readEnum(
+            base.removalEngine,
+            VALID_REMOVAL_ENGINES,
+            DEFAULT_SETTINGS.removalEngine,
+          ),
+          aiModelId: readEnum(
+            base.aiModelId,
+            VALID_AI_MODEL_IDS,
+            DEFAULT_SETTINGS.aiModelId,
+          ),
+          aiVocalMix: normalizeUnit(
+            readNumber(base.aiVocalMix, DEFAULT_SETTINGS.aiVocalMix),
           ),
         }
       : { ...DEFAULT_SETTINGS };
@@ -166,6 +212,19 @@ export function sanitizeSettings(input, base = DEFAULT_SETTINGS) {
       0.5,
       1.5,
     ),
+    removalEngine: readEnum(
+      raw.removalEngine,
+      VALID_REMOVAL_ENGINES,
+      safeBase.removalEngine,
+    ),
+    aiModelId: readEnum(
+      raw.aiModelId,
+      VALID_AI_MODEL_IDS,
+      safeBase.aiModelId,
+    ),
+    aiVocalMix: normalizeUnit(
+      readNumber(raw.aiVocalMix, safeBase.aiVocalMix),
+    ),
   };
 }
 
@@ -178,7 +237,10 @@ export function isDefaultSettings(settings) {
     Math.abs(s.bassCutoffHz - DEFAULT_SETTINGS.bassCutoffHz) < 1e-9 &&
     s.pitchSemitones === DEFAULT_SETTINGS.pitchSemitones &&
     s.formantCompensation === DEFAULT_SETTINGS.formantCompensation &&
-    Math.abs(s.outputGain - DEFAULT_SETTINGS.outputGain) < 1e-9
+    Math.abs(s.outputGain - DEFAULT_SETTINGS.outputGain) < 1e-9 &&
+    s.removalEngine === DEFAULT_SETTINGS.removalEngine &&
+    s.aiModelId === DEFAULT_SETTINGS.aiModelId &&
+    Math.abs(s.aiVocalMix - DEFAULT_SETTINGS.aiVocalMix) < 1e-9
   );
 }
 

@@ -1604,6 +1604,259 @@ input[type="range"].range-slider:disabled {
 }
 
 /* ==========================================================================
+   AI Vocal Separation Controls (Segmented Switcher, Status & Vocal Mix)
+   ========================================================================== */
+.engine-segmented {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.engine-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-block-size: 28px;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.engine-seg-btn:hover:not(:disabled):not([aria-pressed="true"]) {
+  color: var(--text-primary);
+  background: var(--bg-surface-hover);
+}
+
+.engine-seg-btn[aria-pressed="true"] {
+  background: var(--bg-card);
+  color: var(--text-primary);
+  border-color: var(--border-subtle);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.12);
+}
+
+.engine-seg-btn[data-engine="ai"][aria-pressed="true"] {
+  background: var(--vocal-surface);
+  color: var(--vocal-accent);
+  border-color: var(--vocal-border);
+}
+
+.ai-mode-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ai-status-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+}
+
+.ai-status-box[data-ai-state="ready"] {
+  background: var(--live-surface);
+  border-color: var(--live-border);
+}
+
+.ai-status-box[data-ai-state="downloading"],
+.ai-status-box[data-ai-state="loading"],
+.ai-status-box[data-ai-state="warming"] {
+  background: var(--info-bg);
+  border-color: var(--info-border);
+}
+
+.ai-status-box[data-ai-state="fallback"],
+.ai-status-box[data-ai-state="error"] {
+  background: var(--alert-bg);
+  border-color: var(--alert-border);
+}
+
+.ai-status-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+}
+
+.ai-status-dot {
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text-muted);
+}
+
+.ai-status-box[data-ai-state="ready"] .ai-status-dot {
+  background: var(--live-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--live-accent) 25%, transparent);
+}
+
+.ai-status-box[data-ai-state="downloading"] .ai-status-dot,
+.ai-status-box[data-ai-state="loading"] .ai-status-dot,
+.ai-status-box[data-ai-state="warming"] .ai-status-dot {
+  background: var(--pitch-accent);
+}
+
+.ai-status-box[data-ai-state="fallback"] .ai-status-dot,
+.ai-status-box[data-ai-state="error"] .ai-status-dot {
+  background: var(--vocal-accent);
+}
+
+.ai-status-text {
+  flex: 1;
+  min-inline-size: 0;
+  color: var(--text-secondary);
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  word-break: break-word;
+}
+
+.ai-status-box[data-ai-state="ready"] .ai-status-text {
+  color: var(--live-accent);
+  font-weight: 600;
+}
+
+.ai-status-box[data-ai-state="downloading"] .ai-status-text,
+.ai-status-box[data-ai-state="loading"] .ai-status-text,
+.ai-status-box[data-ai-state="warming"] .ai-status-text {
+  color: var(--info-text);
+  font-weight: 600;
+}
+
+.ai-status-box[data-ai-state="fallback"] .ai-status-text,
+.ai-status-box[data-ai-state="error"] .ai-status-text {
+  color: var(--alert-text);
+  font-weight: 600;
+}
+
+.ai-action-btn {
+  flex-shrink: 0;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+/* Native <progress> bar (Modern Web Guidance) */
+progress.ai-progress {
+  --progress-bar-radius: 999px;
+  --progress-bar-track: color-mix(in srgb, var(--border-strong) 35%, var(--bg-card));
+  --progress-bar-fill: var(--vocal-accent);
+  --progress-bar-indeterminate-size: 32%;
+  --progress-bar-indeterminate-animation-duration: 1.4s;
+
+  appearance: none;
+  -webkit-appearance: none;
+  display: block;
+  inline-size: 100%;
+  block-size: 6px;
+  margin: 0;
+  border: 0 solid;
+  border-radius: var(--progress-bar-radius);
+  overflow: clip;
+  background: var(--progress-bar-track);
+  container-type: inline-size;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  progress.ai-progress {
+    --progress-bar-indeterminate-animation-duration: 10s;
+  }
+}
+
+progress.ai-progress:dir(rtl) {
+  --progress-bar-indeterminate-animation: ai-progress-indeterminate
+    var(--progress-bar-indeterminate-animation-duration) infinite linear reverse;
+}
+
+progress.ai-progress:indeterminate {
+  --progress-bar-animation: var(
+    --progress-bar-indeterminate-animation,
+    ai-progress-indeterminate
+      var(--progress-bar-indeterminate-animation-duration) infinite linear
+  );
+}
+
+progress.ai-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+progress.ai-progress::-webkit-progress-value {
+  background: var(--progress-bar-fill);
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 0.25s ease;
+  animation: var(--progress-bar-animation, revert-rule);
+}
+
+progress.ai-progress::-moz-progress-bar {
+  background: var(--progress-bar-fill);
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 0.25s ease;
+  animation: var(--progress-bar-animation, revert-rule);
+}
+
+@keyframes ai-progress-indeterminate {
+  from,
+  to {
+    inline-size: var(--progress-bar-indeterminate-size);
+    margin-right: auto;
+  }
+  from {
+    translate: -100%;
+  }
+  to {
+    translate: 100cqi;
+  }
+}
+
+.ai-mix-presets {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  margin-block-start: 2px;
+}
+
+.ai-preset-btn {
+  min-block-size: 26px;
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ai-preset-btn:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.ai-preset-btn[aria-pressed="true"] {
+  background: var(--vocal-surface);
+  border-color: var(--vocal-border);
+  color: var(--vocal-accent);
+}
+
+/* ==========================================================================
    Forced Colors Mode (Windows High Contrast)
    ========================================================================== */
 @media (forced-colors: active) {
@@ -1614,8 +1867,31 @@ input[type="range"].range-slider:disabled {
   .audio-engine-strip,
   .stage-status-box,
   .list-row,
-  .tabs-bar {
+  .tabs-bar,
+  .engine-segmented,
+  .ai-status-box,
+  .ai-preset-btn {
     border: 1px solid CanvasText;
+  }
+
+  .engine-seg-btn[aria-pressed="true"],
+  .ai-preset-btn[aria-pressed="true"] {
+    background: Highlight;
+    color: HighlightText;
+    border-color: Highlight;
+  }
+
+  progress.ai-progress {
+    border: 1px solid CanvasText;
+    background: Canvas;
+  }
+
+  progress.ai-progress::-webkit-progress-value {
+    background: Highlight;
+  }
+
+  progress.ai-progress::-moz-progress-bar {
+    background: Highlight;
   }
 
   .toggle-switch {

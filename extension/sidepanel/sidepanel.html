@@ -237,7 +237,28 @@
               />
             </div>
 
-            <div class="slider-group">
+            <div class="engine-segmented" id="room-engine-segmented" role="group" aria-label="去人聲引擎模式">
+              <button
+                type="button"
+                id="room-engine-dsp-btn"
+                class="engine-seg-btn"
+                data-engine="dsp"
+                aria-pressed="true"
+              >
+                極速 DSP
+              </button>
+              <button
+                type="button"
+                id="room-engine-ai-btn"
+                class="engine-seg-btn"
+                data-engine="ai"
+                aria-pressed="false"
+              >
+                ✨ AI 伴奏
+              </button>
+            </div>
+
+            <div class="slider-group" id="room-dsp-strength-group">
               <div class="slider-header">
                 <label for="room-vocal-strength" class="control-label">去人聲強度</label>
                 <output id="room-vocal-strength-value" for="room-vocal-strength" class="value-readout">85%</output>
@@ -252,6 +273,64 @@
                 value="85"
                 aria-valuetext="85%"
               />
+            </div>
+
+            <div class="ai-mode-panel" id="room-ai-panel" hidden>
+              <div class="ai-status-box" id="room-ai-status-box" data-ai-state="idle">
+                <div class="ai-status-top">
+                  <span class="ai-status-dot" aria-hidden="true"></span>
+                  <span class="ai-status-text" id="room-ai-status-text" role="status" aria-live="polite">
+                    AI 模型尚未下載（約 30 MB）
+                  </span>
+                  <button type="button" id="room-ai-action-btn" class="btn-ghost-xs ai-action-btn" hidden>
+                    下載
+                  </button>
+                </div>
+                <progress
+                  id="room-ai-progress"
+                  class="ai-progress"
+                  max="100"
+                  aria-label="AI 模型下載或載入進度"
+                  hidden
+                ></progress>
+              </div>
+
+              <div class="slider-group" id="room-ai-mix-group">
+                <div class="slider-header">
+                  <label for="room-ai-vocal-mix" class="control-label">原唱導唱音量</label>
+                  <output id="room-ai-vocal-mix-value" for="room-ai-vocal-mix" class="value-readout">0%</output>
+                </div>
+                <input
+                  type="range"
+                  id="room-ai-vocal-mix"
+                  class="range-slider slider-vocal"
+                  min="0"
+                  max="100"
+                  step="1"
+                  value="0"
+                  aria-valuetext="0%"
+                />
+                <div class="ai-mix-presets" role="group" aria-label="原唱導唱快速預設">
+                  <button
+                    type="button"
+                    id="room-ai-preset-pure"
+                    class="ai-preset-btn"
+                    data-ai-mix="0"
+                    aria-pressed="true"
+                  >
+                    純伴奏 (0%)
+                  </button>
+                  <button
+                    type="button"
+                    id="room-ai-preset-guide"
+                    class="ai-preset-btn"
+                    data-ai-mix="25"
+                    aria-pressed="false"
+                  >
+                    輕導唱 (25%)
+                  </button>
+                </div>
+              </div>
             </div>
 
             <div class="pitch-compact">

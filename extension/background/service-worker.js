@@ -3,6 +3,7 @@ import {
   DEFAULT_SETTINGS,
   MSG,
   OFFSCREEN_PATH,
+  REMOVAL_ENGINES,
   TARGETS,
   isDefaultSettings,
   sanitizeSettings,
@@ -32,6 +33,7 @@ const OFFSCREEN_PING_DELAY_MS = 50;
 // In-flight deduplication handles only (never store persistent tab/capture state in globals).
 let offscreenCreatePromise = null;
 let sessionWriteChain = null;
+let aiDownloadInFlightCount = 0;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -359,6 +361,10 @@ function hasBusyOrActiveSession(sessions) {
 }
 
 async function maybeCloseOffscreenDocument() {
+  if (aiDownloadInFlightCount > 0) {
+    return;
+  }
+
   const sessions = await readTabSessions();
   if (hasBusyOrActiveSession(sessions)) {
     return;
@@ -370,6 +376,7 @@ async function maybeCloseOffscreenDocument() {
 
   let activeTabIds = null;
   let rtcActive = false;
+  let aiDownloading = false;
   try {
     const pingRes = await chrome.runtime.sendMessage({
       target: TARGETS.OFFSCREEN,
@@ -380,19 +387,21 @@ async function maybeCloseOffscreenDocument() {
       activeTabIds = await getOffscreenActiveTabIds();
     }
     rtcActive = await isOffscreenRtcActive(pingRes);
+    aiDownloading = Boolean(pingRes?.aiDownloading);
   } catch {
     // If offscreen is unreachable, treat as having no active pipelines.
     activeTabIds = [];
     rtcActive = false;
+    aiDownloading = false;
   }
 
-  if (activeTabIds.length > 0 || rtcActive) {
+  if (activeTabIds.length > 0 || rtcActive || aiDownloading || aiDownloadInFlightCount > 0) {
     return;
   }
 
   // Re-check sessions right before closing to avoid racing with a new start.
   const latestSessions = await readTabSessions();
-  if (hasBusyOrActiveSession(latestSessions)) {
+  if (hasBusyOrActiveSession(latestSessions) || aiDownloadInFlightCount > 0) {
     return;
   }
 
@@ -1548,6 +1557,118 @@ async function handleRtcStatus(message) {
   return { ok: true };
 }
 
+async function broadcastAiStatusChanged(statusPayload) {
+  for (const target of [TARGETS.POPUP, TARGETS.SIDEPANEL]) {
+    try {
+      await chrome.runtime.sendMessage({
+        target,
+        type: MSG.AI_STATUS_CHANGED,
+        ...statusPayload,
+      });
+    } catch {
+      // Expected when the popup or side panel is not currently open.
+    }
+  }
+}
+
+async function forwardAiToOffscreen(message, { trackDownload = false } = {}) {
+  if (trackDownload) {
+    aiDownloadInFlightCount += 1;
+  }
+  try {
+    await ensureOffscreenDocument();
+    const response = await chrome.runtime.sendMessage({
+      ...message,
+      target: TARGETS.OFFSCREEN,
+    });
+    return response ?? { ok: false, error: 'AI 音訊引擎未回應請求。' };
+  } catch (err) {
+    return {
+      ok: false,
+      error: formatCaptureError(err),
+    };
+  } finally {
+    if (trackDownload) {
+      aiDownloadInFlightCount = Math.max(0, aiDownloadInFlightCount - 1);
+    }
+  }
+}
+
+async function handleAiStatusChanged(message) {
+  const statusPayload = {
+    ok: true,
+    webgpuAvailable: Boolean(message?.webgpuAvailable),
+    backend: typeof message?.backend === 'string' ? message.backend : 'none',
+    state: typeof message?.state === 'string' ? message.state : 'idle',
+    activeModelId:
+      typeof message?.activeModelId === 'string'
+        ? message.activeModelId
+        : DEFAULT_SETTINGS.aiModelId,
+    downloadProgress: message?.downloadProgress ?? null,
+    cachedModels: Array.isArray(message?.cachedModels) ? message.cachedModels : [],
+    rtf:
+      typeof message?.rtf === 'number' && Number.isFinite(message.rtf)
+        ? message.rtf
+        : null,
+    latencySec:
+      typeof message?.latencySec === 'number' && Number.isFinite(message.latencySec)
+        ? message.latencySec
+        : null,
+    fallbackReason:
+      typeof message?.fallbackReason === 'string' ? message.fallbackReason : null,
+    error: typeof message?.error === 'string' ? message.error : null,
+  };
+
+  await broadcastAiStatusChanged(statusPayload);
+
+  const explicitTabId = normalizeTabId(message?.tabId);
+  if (
+    statusPayload.state === 'fallback' ||
+    (statusPayload.state === 'error' && explicitTabId !== null)
+  ) {
+    const updatedTabEntries = await mutateTabSessions((sessions) => {
+      const updated = [];
+      for (const [key, entry] of Object.entries(sessions)) {
+        const entryTabId = normalizeTabId(key);
+        if (entryTabId === null || !entry || entry.captureState !== CAPTURE_STATES.ACTIVE) {
+          continue;
+        }
+        const matchesTab = explicitTabId !== null ? entryTabId === explicitTabId : true;
+        if (!matchesTab) {
+          continue;
+        }
+        if (
+          entry.settings?.removalEngine === REMOVAL_ENGINES.AI ||
+          explicitTabId === entryTabId
+        ) {
+          const nextSettings = sanitizeSettings(
+            { ...entry.settings, removalEngine: REMOVAL_ENGINES.DSP },
+            entry.settings,
+          );
+          const nextEntry = {
+            ...entry,
+            settings: nextSettings,
+          };
+          sessions[key] = nextEntry;
+          updated.push({ tabId: entryTabId, session: nextEntry });
+        }
+      }
+      return updated;
+    });
+
+    for (const { tabId, session } of updatedTabEntries) {
+      await updateTabBadge(tabId, true, session.settings);
+      const tab = await resolveTargetTab(tabId);
+      if (tab) {
+        const payload = await buildTabStatePayload(tab, session, null);
+        await broadcastStateChanged(payload);
+      }
+    }
+  }
+
+  return { ok: true };
+}
+
 async function routeBackgroundMessage(message, sender) {
   switch (message.type) {
     case MSG.GET_TAB_STATE:
@@ -1582,6 +1703,14 @@ async function routeBackgroundMessage(message, sender) {
       return handleOpenMicSetup();
     case MSG.MIC_PERMISSION_GRANTED:
       return handleMicPermissionGranted();
+    case MSG.AI_GET_STATUS:
+    case MSG.AI_DELETE_MODEL:
+    case MSG.AI_IMPORT_MODEL:
+      return forwardAiToOffscreen(message);
+    case MSG.AI_DOWNLOAD_MODEL:
+      return forwardAiToOffscreen(message, { trackDownload: true });
+    case MSG.AI_STATUS_CHANGED:
+      return handleAiStatusChanged(message);
     case MSG.GET_RTC_STATUS:
       return forwardRtcToOffscreen(message, { requireOffscreen: false });
     case MSG.RTC_START_BROADCAST:

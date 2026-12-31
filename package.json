@@ -5,13 +5,15 @@
   "type": "module",
   "description": "YouTube KTV Chrome Extension (MV3) — real-time vocal removal, pitch shifting, song memory, and multiplayer KTV rooms.",
   "scripts": {
-    "prepare:assets": "node scripts/vendor-stretch.mjs && python3 scripts/generate-icons.py",
-    "build:extension": "esbuild extension/sidepanel/src/index.js --bundle --format=esm --platform=browser --target=chrome116 --outfile=extension/sidepanel/sidepanel.bundle.js",
+    "prepare:ort": "node scripts/vendor-ort.mjs",
+    "prepare:assets": "node scripts/vendor-stretch.mjs && node scripts/vendor-ort.mjs && python3 scripts/generate-icons.py",
+    "build:extension": "node scripts/vendor-ort.mjs && esbuild extension/sidepanel/src/index.js --bundle --format=esm --platform=browser --target=chrome116 --outfile=extension/sidepanel/sidepanel.bundle.js",
     "test": "vitest run",
     "verify:manifest": "node scripts/verify-manifest.mjs"
   },
   "dependencies": {
-    "firebase": "^11.6.0"
+    "firebase": "^11.6.0",
+    "onnxruntime-web": "^1.31.1"
   },
   "devDependencies": {
     "esbuild": "^0.25.0",

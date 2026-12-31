@@ -1,4 +1,10 @@
-import { DEFAULT_SETTINGS, sanitizeSettings } from '../../shared/constants.js';
+import {
+  AI_MODEL_IDS,
+  DEFAULT_SETTINGS,
+  REMOVAL_ENGINES,
+  sanitizeSettings,
+} from '../../shared/constants.js';
+import { getAiModelSpec } from '../../offscreen/ai/model-catalog.js';
 import { formatPitchLabel } from '../../shared/state-helpers.js';
 import { canControlRoom, normalizeRoomId } from '../../shared/room-protocol.js';
 import { RoomController } from './room-controller.js';
@@ -71,8 +77,20 @@ const el = {
   playPauseBtn: document.getElementById('play-pause-btn'),
   nextSongBtn: document.getElementById('next-song-btn'),
   roomVocalToggle: document.getElementById('room-vocal-toggle'),
+  roomEngineSegmented: document.getElementById('room-engine-segmented'),
+  roomEngineDspBtn: document.getElementById('room-engine-dsp-btn'),
+  roomEngineAiBtn: document.getElementById('room-engine-ai-btn'),
+  roomDspStrengthGroup: document.getElementById('room-dsp-strength-group'),
   roomVocalStrength: document.getElementById('room-vocal-strength'),
   roomVocalStrengthValue: document.getElementById('room-vocal-strength-value'),
+  roomAiPanel: document.getElementById('room-ai-panel'),
+  roomAiStatusBox: document.getElementById('room-ai-status-box'),
+  roomAiStatusText: document.getElementById('room-ai-status-text'),
+  roomAiActionBtn: document.getElementById('room-ai-action-btn'),
+  roomAiProgress: document.getElementById('room-ai-progress'),
+  roomAiVocalMix: document.getElementById('room-ai-vocal-mix'),
+  roomAiVocalMixValue: document.getElementById('room-ai-vocal-mix-value'),
+  roomAiPresetButtons: Array.from(document.querySelectorAll('.ai-preset-btn')),
   roomPitchDown: document.getElementById('room-pitch-down'),
   roomPitchReset: document.getElementById('room-pitch-reset'),
   roomPitchReadout: document.getElementById('room-pitch-readout'),
@@ -144,12 +162,28 @@ const el = {
 let activeSliderId = null;
 let ktvThrottleTimer = null;
 let pendingKtvPatch = null;
+let aiMixThrottleTimer = null;
+let pendingAiMix = null;
 let micThrottleTimer = null;
 let pendingMicPatch = null;
 let lastThumbVideoId = '';
 let lastRenderedReactionsKey = '';
 
 const controller = new RoomController(render);
+
+function formatMb(bytes) {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) {
+    return '0.0';
+  }
+  return (bytes / (1024 * 1024)).toFixed(1);
+}
+
+function syncAiPresetButtons(pct) {
+  for (const btn of el.roomAiPresetButtons) {
+    const targetPct = Number(btn.dataset.aiMix);
+    btn.setAttribute('aria-pressed', String(pct === targetPct));
+  }
+}
 
 function syncSliderVisual(slider, ariaText) {
   if (!slider) return;
@@ -204,6 +238,21 @@ function queueKtvPatch(patch) {
   pendingKtvPatch = { ...(pendingKtvPatch || {}), ...patch };
   if (!ktvThrottleTimer) {
     ktvThrottleTimer = setTimeout(flushKtvPatch, SLIDER_THROTTLE_MS);
+  }
+}
+
+function flushAiMix() {
+  aiMixThrottleTimer = null;
+  if (pendingAiMix === null) return;
+  const mix = pendingAiMix;
+  pendingAiMix = null;
+  void controller.setAiVocalMix(mix);
+}
+
+function queueAiMix(mix) {
+  pendingAiMix = mix;
+  if (!aiMixThrottleTimer) {
+    aiMixThrottleTimer = setTimeout(flushAiMix, SLIDER_THROTTLE_MS);
   }
 }
 
@@ -285,6 +334,138 @@ function renderLobby(state) {
   }
 }
 
+function renderAiControls(state, ktv) {
+  const localAudio = state.localAudioSettings || DEFAULT_SETTINGS;
+  const aiStatus = state.aiStatus || {};
+  const isAiEngine = localAudio.removalEngine === REMOVAL_ENGINES.AI;
+
+  if (el.roomEngineDspBtn && el.roomEngineAiBtn) {
+    el.roomEngineDspBtn.setAttribute('aria-pressed', String(!isAiEngine));
+    el.roomEngineAiBtn.setAttribute('aria-pressed', String(isAiEngine));
+  }
+  if (el.roomDspStrengthGroup) {
+    el.roomDspStrengthGroup.hidden = isAiEngine;
+  }
+  if (el.roomAiPanel) {
+    el.roomAiPanel.hidden = !isAiEngine;
+  }
+
+  if (!isAiEngine) {
+    return;
+  }
+
+  const activeModelId =
+    localAudio.aiModelId || aiStatus.activeModelId || AI_MODEL_IDS.MDX_KARA;
+  const isCached = controller.isModelCached(activeModelId);
+  const aiState = aiStatus.state || 'idle';
+
+  if (el.roomAiStatusBox) {
+    el.roomAiStatusBox.dataset.aiState = aiState;
+  }
+
+  let statusText = '';
+  let showProgress = false;
+  let progressValue = null;
+  let actionLabel = '';
+
+  if (aiState === 'downloading') {
+    showProgress = true;
+    const dp = aiStatus.downloadProgress;
+    if (dp && typeof dp.percent === 'number' && Number.isFinite(dp.percent)) {
+      progressValue = Math.min(100, Math.max(0, Math.round(dp.percent)));
+      statusText =
+        dp.total > 0
+          ? `下載 AI 模型中 ${progressValue}% · ${formatMb(dp.loaded)} / ${formatMb(dp.total)} MB`
+          : `下載 AI 模型中 ${progressValue}%`;
+    } else {
+      statusText = '下載 AI 模型中…';
+    }
+  } else if (aiState === 'loading') {
+    showProgress = true;
+    statusText = '載入 AI 模型中…';
+  } else if (aiState === 'warming') {
+    showProgress = true;
+    statusText = 'AI 暖機緩衝中…';
+  } else if (aiState === 'ready') {
+    const latency =
+      typeof aiStatus.latencySec === 'number' &&
+      Number.isFinite(aiStatus.latencySec) &&
+      aiStatus.latencySec > 0
+        ? aiStatus.latencySec.toFixed(1)
+        : '2.0';
+    if (!ktv.vocalRemovalEnabled) {
+      statusText = 'AI 引擎就緒（開啟即時去人聲立即生效）';
+    } else if (aiStatus.backend === 'webgpu') {
+      statusText = `WebGPU 加速中 · 延遲 ~${latency}s`;
+    } else if (aiStatus.backend === 'wasm') {
+      statusText = `WASM CPU 模式 · 延遲 ~${latency}s`;
+    } else {
+      statusText = `AI 伴奏運行中 · 延遲 ~${latency}s`;
+    }
+  } else if (aiState === 'fallback') {
+    statusText = aiStatus.fallbackReason
+      ? `算力不足已自動切回 DSP（${aiStatus.fallbackReason}）`
+      : '算力不足，已自動切回極速 DSP';
+    actionLabel = '重試 AI';
+  } else if (aiState === 'error') {
+    statusText = aiStatus.error || 'AI 引擎發生錯誤';
+    actionLabel = '重試';
+  } else if (!isCached) {
+    if (activeModelId === AI_MODEL_IDS.CUSTOM) {
+      statusText = '尚未匯入本機 .onnx 模型（請至擴充彈窗匯入）';
+    } else {
+      const spec = getAiModelSpec(activeModelId);
+      const approxMb =
+        spec.sizeBytes > 0 ? Math.round(spec.sizeBytes / (1024 * 1024)) : 30;
+      statusText = `尚未下載 AI 模型（約 ${approxMb} MB）`;
+      actionLabel = '下載';
+    }
+  } else if (!state.activeTab?.active) {
+    statusText = 'AI 模型已就緒（啟用本機音效後生效）';
+  } else if (!ktv.vocalRemovalEnabled) {
+    statusText = 'AI 模型已就緒（開啟即時去人聲即可使用）';
+  } else {
+    statusText = aiStatus.webgpuAvailable
+      ? 'WebGPU 就緒 · 啟動 AI 伴奏中…'
+      : 'AI 模型已就緒 · 啟動中…';
+  }
+
+  if (el.roomAiStatusText) {
+    el.roomAiStatusText.textContent = statusText;
+  }
+
+  if (el.roomAiProgress) {
+    el.roomAiProgress.hidden = !showProgress;
+    if (showProgress) {
+      if (progressValue === null) {
+        el.roomAiProgress.removeAttribute('value');
+      } else {
+        el.roomAiProgress.value = progressValue;
+      }
+    }
+  }
+
+  if (el.roomAiActionBtn) {
+    el.roomAiActionBtn.hidden = !actionLabel;
+    if (actionLabel) {
+      el.roomAiActionBtn.textContent = actionLabel;
+    }
+  }
+
+  const mixPct = Math.round((localAudio.aiVocalMix ?? 0) * 100);
+  if (el.roomAiVocalMix) {
+    if (activeSliderId !== el.roomAiVocalMix.id) {
+      el.roomAiVocalMix.value = String(mixPct);
+    }
+    const displayedPct = Number(el.roomAiVocalMix.value);
+    if (el.roomAiVocalMixValue) {
+      el.roomAiVocalMixValue.textContent = `${displayedPct}%`;
+    }
+    syncSliderVisual(el.roomAiVocalMix, `${displayedPct}%`);
+    syncAiPresetButtons(displayedPct);
+  }
+}
+
 function renderNowPlaying(state) {
   const { room, user, syncStatus, remoteVolume, rtcStatus } = state;
   const song = room?.currentSong || {};
@@ -327,10 +508,15 @@ function renderNowPlaying(state) {
   if (el.audioEngineStrip && el.audioEngineText && el.activateAudioBtn) {
     const tab = state.activeTab;
     const isAudioActive = Boolean(tab?.active);
+    const isAiActive =
+      state.localAudioSettings?.removalEngine === REMOVAL_ENGINES.AI &&
+      ktv.vocalRemovalEnabled;
     el.audioEngineStrip.hidden = isListeningRemote;
     el.audioEngineStrip.dataset.active = String(isAudioActive);
     if (isAudioActive) {
-      el.audioEngineText.textContent = '本機音效引擎已啟用・去人聲與升降 Key 即時生效';
+      el.audioEngineText.textContent = isAiActive
+        ? '本機音效已啟用・AI 伴奏與升降 Key 即時生效'
+        : '本機音效引擎已啟用・去人聲與升降 Key 即時生效';
       el.activateAudioBtn.hidden = true;
     } else if (tab?.capturable === false) {
       el.audioEngineText.textContent = '請切換至 YouTube 分頁以啟用即時去人聲與升降 Key';
@@ -357,6 +543,8 @@ function renderNowPlaying(state) {
     }
     el.roomVocalStrengthValue.textContent = `${vocalPct}%`;
     syncSliderVisual(el.roomVocalStrength, `${vocalPct}%`);
+
+    renderAiControls(state, ktv);
 
     const pitchLabel = formatPitchLabel(ktv.pitchSemitones);
     el.roomPitchReadout.textContent = pitchLabel;
@@ -806,6 +994,22 @@ function bindEvents() {
     });
   });
 
+  if (el.roomEngineDspBtn) {
+    el.roomEngineDspBtn.addEventListener('click', () => {
+      void controller.setRemovalEngine(REMOVAL_ENGINES.DSP);
+    });
+  }
+  if (el.roomEngineAiBtn) {
+    el.roomEngineAiBtn.addEventListener('click', () => {
+      void controller.setRemovalEngine(REMOVAL_ENGINES.AI);
+    });
+  }
+  if (el.roomAiActionBtn) {
+    el.roomAiActionBtn.addEventListener('click', () => {
+      void controller.setRemovalEngine(REMOVAL_ENGINES.AI);
+    });
+  }
+
   el.roomVocalStrength.addEventListener('pointerdown', () => {
     activeSliderId = el.roomVocalStrength.id;
   });
@@ -821,6 +1025,57 @@ function bindEvents() {
     syncSliderVisual(el.roomVocalStrength, `${pct}%`);
     void controller.updateKtvSettings({ vocalStrength: pct / 100 });
   });
+
+  if (el.roomAiVocalMix) {
+    el.roomAiVocalMix.addEventListener('pointerdown', () => {
+      activeSliderId = el.roomAiVocalMix.id;
+    });
+    el.roomAiVocalMix.addEventListener('input', () => {
+      const pct = Number(el.roomAiVocalMix.value);
+      if (el.roomAiVocalMixValue) {
+        el.roomAiVocalMixValue.textContent = `${pct}%`;
+      }
+      syncSliderVisual(el.roomAiVocalMix, `${pct}%`);
+      syncAiPresetButtons(pct);
+      queueAiMix(pct / 100);
+    });
+    el.roomAiVocalMix.addEventListener('change', () => {
+      activeSliderId = null;
+      if (aiMixThrottleTimer) {
+        clearTimeout(aiMixThrottleTimer);
+        aiMixThrottleTimer = null;
+      }
+      pendingAiMix = null;
+      const pct = Number(el.roomAiVocalMix.value);
+      if (el.roomAiVocalMixValue) {
+        el.roomAiVocalMixValue.textContent = `${pct}%`;
+      }
+      syncSliderVisual(el.roomAiVocalMix, `${pct}%`);
+      syncAiPresetButtons(pct);
+      void controller.setAiVocalMix(pct / 100);
+    });
+  }
+
+  for (const btn of el.roomAiPresetButtons) {
+    btn.addEventListener('click', () => {
+      const pct = Number(btn.dataset.aiMix);
+      if (!Number.isFinite(pct)) return;
+      if (aiMixThrottleTimer) {
+        clearTimeout(aiMixThrottleTimer);
+        aiMixThrottleTimer = null;
+      }
+      pendingAiMix = null;
+      if (el.roomAiVocalMix) {
+        el.roomAiVocalMix.value = String(pct);
+        syncSliderVisual(el.roomAiVocalMix, `${pct}%`);
+      }
+      if (el.roomAiVocalMixValue) {
+        el.roomAiVocalMixValue.textContent = `${pct}%`;
+      }
+      syncAiPresetButtons(pct);
+      void controller.setAiVocalMix(pct / 100);
+    });
+  }
 
   el.roomPitchDown.addEventListener('click', () => {
     const cur = sanitizeSettings(controller.getState().room?.ktvSettings).pitchSemitones;
@@ -992,6 +1247,7 @@ function bindEvents() {
   // Initialize slider progress CSS vars
   for (const slider of [
     el.roomVocalStrength,
+    el.roomAiVocalMix,
     el.roomPitchSlider,
     el.remoteVolumeSlider,
     el.micGainSlider,
